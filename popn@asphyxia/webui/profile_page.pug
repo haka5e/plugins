@@ -1,6 +1,8 @@
 //DATA//
   profile: DB.FindOne(refid, { collection: 'profile' })
   rivals: DB.FindOne(refid, { collection: 'rivals' })
+  params: DB.FindOne(refid, { collection: 'params', version: 'v29' })
+  m39Scores: DB.FindOne(refid, { collection: 'scores', version: 'v29' })
 
 div
   div.notification.is-success.is-hidden#import-success
@@ -11,19 +13,544 @@ div
       p.card-header-title
         span.icon
           i.mdi.mdi-account-edit
-        | User Detail
+        span() User Detail
     .card-content
       form(method="post" action="/emit/updatePnmPlayerInfo")
         input(type="hidden" id="refid" name="refid" value=refid)
         .field
-          label.label Name
+          label.label() Name
           .control
             input.input(type="text" name="name" maxlength="6", value=profile.name)
         .field
           button.button.is-primary(type="submit")
             span.icon
               i.mdi.mdi-check
-            span Submit
+            span() Submit
+  - const playParams = (params && params.params) || {}
+  - const scoreEntries = Object.entries((m39Scores && m39Scores.scores) || {})
+  - const sheetNames = ['Light', 'Normal', 'Hyper', 'EX']
+  - const recentMusic = Array.isArray(playParams.latest_music) ? playParams.latest_music.filter((id) => Number(id) >= 0).slice(0, 5) : []
+  - const favoriteMusic = Array.isArray(playParams.nice) ? playParams.nice.filter((id) => Number(id) >= 0).slice(0, 10) : []
+  - const scoreByMusic = scoreEntries.reduce((songs, [key, record]) => { const [musicId, sheet] = key.split(':'); if (!songs[musicId]) songs[musicId] = { musicId, sheets: Array(4).fill(null), plays: 0 }; songs[musicId].sheets[Number(sheet)] = record; songs[musicId].plays += Number(record.cnt) || 0; return songs; }, {})
+  - const recentSongIds = [...recentMusic.map(String), ...Object.keys(scoreByMusic).sort((a, b) => (scoreByMusic[b].plays - scoreByMusic[a].plays) || Number(b) - Number(a))].filter((id, index, list) => list.indexOf(id) === index).slice(0, 20)
+  - const recentSongRows = recentSongIds.map((musicId) => scoreByMusic[musicId] || { musicId, sheets: Array(4).fill(null), plays: 0 })
+  - const favoriteRows = favoriteMusic.map(String).map((musicId) => scoreByMusic[musicId] || { musicId, sheets: Array(4).fill(null), plays: 0 })
+  - const boxRange = (type, ranges) => ranges.flatMap(([from, to]) => Array.from({ length: to - from + 1 }, (_, offset) => ({ id: from + offset, label: `${type.toUpperCase()} ${(from + offset).toString().padStart(4, '0')}`, image: `official_box/${type}_${(from + offset).toString().padStart(4, '0')}.png` })))
+  - const officialBoxAssets = { stage_bk: boxRange('stage_bk', [[1, 21]]), hi_light: boxRange('hi_light', [[1, 21]]), touch_th: boxRange('touch_th', [[4, 32]]), cover: boxRange('cover', [[4, 32]]), deco_sh: boxRange('deco_sh', [[1, 22]]), deco_se: boxRange('deco_se', [[1, 75], [77, 82]]) }
+  - const lastPlayedAt = Number(playParams.m39_last_played_at || 0)
+  - const lastPlayedLabel = lastPlayedAt > 0 ? new Date(lastPlayedAt * 1000).toLocaleString('ko-KR') : '-'
+  - const modePlayCounts = { normal: Number(playParams.m39_mode_normal) || 0, extra: Number(playParams.m39_mode_extra) || 0, time10: Number(playParams.m39_mode_time10) || 0, time16: Number(playParams.m39_mode_time16) || 0 }
+  - const officialImageRoot = 'static/asset/official_playdata/'
+  - const popnClassImage = officialImageRoot + `popclass${Math.max(0, Math.min(10, Number(playParams.popn_class) || 0))}.png`
+  - const popnClassScore = playParams.power_point != null ? (Number(playParams.power_point) / 100).toFixed(2) : '-'
+  - const typeLabel = Number(playParams.lane_type || 0) === 0 ? 'NORMAL' : String(playParams.lane_type)
+  - const lineLabel = Number(playParams.lane_line || 0) ? 'ON' : 'OFF'
+  - const typeImage = officialImageRoot + `lane${Number(playParams.lane_type || 0) === 0 ? 0 : 1}.png`
+  - const lineImage = officialImageRoot + (Number(playParams.lane_line || 0) ? 'on.png' : 'off.png')
+  - const superExtraGauge = Math.max(0, Math.min(6, Number(playParams.ep) || 0))
+  - const rankImageNames = ['rank_none', 'rank_e', 'rank_d', 'rank_c', 'rank_b', 'rank_b_plus', 'rank_a1', 'rank_a1_plus', 'rank_a2', 'rank_a2_plus', 'rank_a3', 'rank_s', 'rank_s_plus']
+  - const medalImageNames = ['meda_k', 'meda_j', 'meda_i', 'meda_h', 'meda_g', 'meda_f', 'meda_e', 'meda_d', 'meda_c', 'meda_b', 'meda_a']
+  - const scoreRankIndex = (record) => { if (!record || Number(record.score) <= 0) return 0; const saved = Number(record.clear_rank); if (saved > 0 && saved < rankImageNames.length) return saved; const score = Number(record.score); return score < 50000 ? 1 : score < 62000 ? 2 : score < 72000 ? 3 : score < 77000 ? 4 : score < 82000 ? 5 : score < 86000 ? 6 : score < 90000 ? 7 : score < 93000 ? 8 : score < 95000 ? 9 : score < 98000 ? 10 : score < 99000 ? 11 : 12; }
+  - const scoreMedalIndex = (record) => { const saved = Math.round(Number(record && record.clear_type) / 100); return saved >= 2 ? Math.max(0, Math.min(medalImageNames.length - 1, saved - 2)) : -1; }
+  style.
+    .popn-playdata { max-width: 920px; margin: 1.25rem auto; font-family: Arial, sans-serif; color: #24324a; }
+    .popn-playdata-section { overflow: hidden; margin-bottom: 1.4rem; border: 4px solid #5c61b8; border-radius: 18px; background: #fffef1; box-shadow: 0 2px 0 #f5a3af; }
+    .popn-playdata-title { margin: 0; padding: .38rem .9rem; border-bottom: 3px solid #ef9da9; background: linear-gradient(#ffd95b 0 58%, #ffa5af 58%); color: #1a3781; font-size: 1.45rem; font-weight: 900; text-shadow: 1px 1px #fff; }
+    .popn-playdata-title:before { content: '▶ '; color: #ff5880; }
+    .popn-status { display: grid; grid-template-columns: minmax(180px, .8fr) minmax(300px, 1fr); gap: 1.25rem; padding: 1.1rem 1.4rem; }
+    .popn-character-placeholder { display: flex; min-height: 255px; align-items: center; justify-content: center; overflow:hidden; border: 7px solid #8f6fcd; border-radius: 22px; background: repeating-linear-gradient(135deg,#fff6bd 0 18px,#e4f7df 18px 36px); color: #514184; text-align: center; font-size: 1.1rem; font-weight: bold; }
+    .popn-character-placeholder > img { display:block; width:100%; height:100%; min-height:255px; object-fit:cover; object-position:center; }
+    .popn-status-list { margin: 0; } .popn-status-list div { display: grid; grid-template-columns: 155px 1fr; min-height: 2.15rem; align-items: center; border-bottom: 2px solid #343b65; } .popn-status-list dt { font-weight: 800; } .popn-status-list dt:before { content: '◆'; color: #2e539c; margin-right: .25rem; } .popn-character-detail { display:flex; min-height:42px; align-items:center; gap:.5rem; } .popn-character-detail img { width:44px; height:44px; object-fit:cover; } .popn-character-detail img[hidden] { display:none; } .popn-super-extra { display:block; width:auto; height:30px; max-width:100%; object-fit:contain; }
+    .popn-mode-table { width:100%; margin:.3rem 0 .8rem; border-collapse:collapse; color:#08205c; font-size:.88rem; font-weight:800; } .popn-mode-table td { padding:.3rem .45rem; } .popn-mode-table td:first-child { width:155px; white-space:nowrap; } .popn-mode-table tr:nth-child(1) { background:#d9ffb5; } .popn-mode-table tr:nth-child(2) { background:#ffd69b; } .popn-mode-table tr:nth-child(3) { background:#efc5fa; } .popn-mode-table tr:nth-child(4) { background:#efd3fa; } .popn-setting-grid { display:grid; grid-template-columns:repeat(4, 1fr); gap:.55rem; margin-top:.75rem; } .popn-setting-grid div { min-height:76px; padding:.6rem .35rem; border:3px solid #8dc6da; border-radius:9px; background:linear-gradient(135deg,#fffef1,#eaf8ff); color:#173a7a; text-align:center; } .popn-setting-label { display:block; font-size:.76rem; font-weight:900; letter-spacing:.05em; } .popn-setting-value { display:block; margin-top:.35rem; font-size:1.35rem; font-weight:900; line-height:1; } .popn-setting-icon { display:block; width:auto; height:29px; max-width:55px; margin:.35rem auto 0; object-fit:contain; } .popn-popclass { display:flex; flex-direction:column; align-items:flex-start; gap:.2rem; } .popn-popclass img { width:76px; height:76px; object-fit:contain; } .popn-popclass span { min-width:76px; text-align:center; font-weight:800; }
+    .popn-song-table { width: 100%; border-collapse: collapse; font-size: .9rem; } .popn-song-table th { padding: .45rem; border-bottom: 2px solid #41416b; background: #d9d9df; } .popn-song-table td { padding: .45rem; border-bottom: 1px solid #555675; text-align: center; } .popn-song-table td:first-child { min-width: 205px; background:#eeeeee; text-align:left; } .popn-song-table th:nth-child(2), .popn-song-table td:nth-child(2) { background:#d9eeff; } .popn-song-table th:nth-child(3), .popn-song-table td:nth-child(3) { background:#def9c4; } .popn-song-table th:nth-child(4), .popn-song-table td:nth-child(4) { background:#fffbc9; } .popn-song-table th:nth-child(5), .popn-song-table td:nth-child(5) { background:#f8d5fc; } .popn-song-title { display:block; color:#9a3864; font-weight:bold; } .popn-song-id { display:block; color:#62667d; font-size:.78rem; } .popn-score-record { display:flex; flex-direction:column; align-items:center; gap:.08rem; line-height:1; } .popn-score-art { display:flex; justify-content:center; align-items:center; height:22px; gap:2px; } .popn-score-art img { max-width:26px; max-height:21px; object-fit:contain; } .popn-score-number { font-size:.78rem; }
+    @media (max-width: 680px) { .popn-status { grid-template-columns: 1fr; padding: .8rem; } .popn-character-placeholder { min-height: 120px; } .popn-status-list div { grid-template-columns: 125px 1fr; } .popn-setting-grid { grid-template-columns: repeat(2,1fr); } .popn-song-table { font-size:.75rem; } .popn-song-table td:first-child { min-width:120px; } }
+  .popn-playdata
+    .popn-playdata-section
+      h2.popn-playdata-title() Status
+      .popn-status
+        .popn-character-placeholder#popn-character-preview(data-character-id=playParams.chara != null ? playParams.chara : '')
+        div
+          dl.popn-status-list
+            div
+              dt() Player name
+              dd= profile && profile.name ? profile.name : '-'
+            div
+              dt() Used character
+              dd.popn-character-detail
+                img#popn-character-icon(alt="Character icon" hidden)
+                span#popn-character-detail -
+            div
+              dt() POP'N class
+              dd.popn-popclass
+                img(src=popnClassImage alt='POP\'N CLASS')
+                span= popnClassScore
+            div
+              dt() Super Extra gauge
+              dd
+                img.popn-super-extra(src=officialImageRoot + `txt_ex_${superExtraGauge}.png` alt=`Super Extra gauge ${superExtraGauge}`)
+          strong() Mode play counts
+          table.popn-mode-table
+            tbody
+              tr
+                td NORMAL
+                td= modePlayCounts.normal
+              tr
+                td EXTRA
+                td= modePlayCounts.extra
+              tr
+                td TIME PLAY 10 min
+                td= modePlayCounts.time10
+              tr
+                td TIME PLAY 16 min
+                td= modePlayCounts.time16
+          strong() Environment settings
+          .popn-setting-grid
+            div
+              span.popn-setting-label TYPE
+              img.popn-setting-icon(src=typeImage alt=typeLabel title=typeLabel)
+            div
+              span.popn-setting-label BRIGHTNESS
+              span.popn-setting-value= playParams.brightness != null ? playParams.brightness : '-'
+            div
+              span.popn-setting-label KEY BEAM
+              span.popn-setting-value= playParams.key_beam != null ? playParams.key_beam : '-'
+            div
+              span.popn-setting-label LINE
+              img.popn-setting-icon(src=lineImage alt=lineLabel title=lineLabel)
+          dl.popn-status-list
+            div
+              dt() Last saved play
+              dd #{lastPlayedLabel}
+    .popn-playdata-section
+      h2.popn-playdata-title() Recently played songs
+      if recentSongRows.length
+        .table-container
+          table.popn-song-table
+            thead
+              tr
+                th() Song (title / genre)
+                each sheetName in sheetNames
+                  th #{sheetName.toUpperCase()}
+            tbody
+              each row, index in recentSongRows
+                tr
+                  td
+                    span.popn-song-title(data-music-id=row.musicId data-rank=index + 1) #{index + 1}. Music
+                    span.popn-song-id(data-music-meta=row.musicId)
+                  each record in row.sheets
+                    td
+                      if record
+                        - const rankImage = rankImageNames[scoreRankIndex(record)]
+                        - const medalIndex = scoreMedalIndex(record)
+                        - const medalImage = medalIndex >= 0 ? medalImageNames[medalIndex] : 'meda_none'
+                        .popn-score-record
+                          .popn-score-art
+                            img(src=officialImageRoot + `medal/${medalImage}.png` alt='Clear medal')
+                            img(src=officialImageRoot + `medal/${rankImage}.png` alt='Score rank')
+                          span.popn-score-number= record.score
+                      else
+                        | -
+      else
+        p.p-4.has-text-grey() No High Cheers score record has been saved yet. Play one song with a card, then reload this page.
+    .popn-playdata-section
+      h2.popn-playdata-title() Favorites
+      if favoriteRows.length
+        .table-container
+          table.popn-song-table
+            thead
+              tr
+                th Song (title / genre)
+                each sheetName in sheetNames
+                  th #{sheetName.toUpperCase()}
+            tbody
+              each row, index in favoriteRows
+                tr
+                  td
+                    span.popn-song-title(data-music-id=row.musicId data-rank=index + 1) #{index + 1}. Music
+                    span.popn-song-id(data-music-meta=row.musicId)
+                  each record in row.sheets
+                    td
+                      if record
+                        - const rankImage = rankImageNames[scoreRankIndex(record)]
+                        - const medalIndex = scoreMedalIndex(record)
+                        - const medalImage = medalIndex >= 0 ? medalImageNames[medalIndex] : 'meda_none'
+                        .popn-score-record
+                          .popn-score-art
+                            img(src=officialImageRoot + `medal/${medalImage}.png` alt='Clear medal')
+                            img(src=officialImageRoot + `medal/${rankImage}.png` alt='Score rank')
+                          span.popn-score-number= record.score
+                      else
+                        | -
+      else
+        p.p-4.has-text-grey No favorites registered yet.
+  - const decor = (params && params.params) || {}
+  - const currentSeals = Array.from({ length: 7 }, (_, index) => decor[`seal_${index}`] || 0)
+  - const currentSeat = decor.seat || 0
+  style.
+    .popn-deco-layout { position: relative; max-width: 860px; height: 580px; margin: .35rem auto 1.5rem; }
+    .popn-deco-slot { position: absolute; width: 240px; min-height: 170px; }
+    .popn-deco-slot label { display: block; margin: 0 0 .25rem; color: #4a4a4a; font-size: .8rem; font-weight: 700; }
+    .popn-deco-thumb { display:block; width:220px; height:150px; margin:.55rem auto 0; object-fit:contain; }
+    .popn-deco-slot[data-slot="0"] { left: 0; top: 32px; } .popn-deco-slot[data-slot="1"] { left: 0; top: 306px; }
+    .popn-deco-slot[data-slot="2"] { left: 50%; top: 0; transform: translateX(-50%); } .popn-deco-slot[data-slot="3"] { left: 50%; top: 205px; transform: translateX(-50%); } .popn-deco-slot[data-slot="4"] { left: 50%; top: 410px; transform: translateX(-50%); }
+    .popn-deco-slot[data-slot="5"] { right: 0; top: 32px; } .popn-deco-slot[data-slot="6"] { right: 0; top: 306px; }
+    #popn-decoration-seat-thumb { margin-left:0; }
+    @media (max-width: 760px) { .popn-deco-layout { display: grid; height: auto; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; } .popn-deco-slot { position: static; width: auto; transform: none !important; } }
+    .popn-touch-themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(155px, 1fr)); gap: .75rem; }
+    .popn-touch-theme { display: block; border: 2px solid #dbdbdb; border-radius: 8px; padding: .35rem; cursor: pointer; }
+    .popn-touch-theme:has(input:checked) { border-color: #3273dc; box-shadow: 0 0 0 2px rgba(50,115,220,.18); }
+    .popn-touch-theme img { width: 100%; height: 92px; object-fit: contain; display: block; }
+  .card
+    .card-header
+      p.card-header-title
+        span.icon
+          i.mdi.mdi-image-filter-vintage
+        span() High Cheers Profile Decoration
+    .card-content
+      form(method="post" action="/emit/updatePnmDecoration")
+        input(type="hidden" name="refid" value=refid)
+        label.label() Deco parts (seals) — choose one item at each in-game position
+        .popn-deco-layout#popn-decoration-picker
+        .field
+          label.label() Deco part (seat) - background effect
+          .control
+            .select
+              select(name="seat" id="popn-decoration-seat")
+          img.popn-deco-thumb#popn-decoration-seat-thumb(alt="Seat decoration thumbnail" hidden)
+        .field.mt-4
+          button.button.is-primary(type="submit")
+            span.icon
+              i.mdi.mdi-content-save
+            span() Save decoration
+      script.
+        (() => {
+          const savedSeals = !{JSON.stringify(currentSeals)};
+          const savedSeat = #{currentSeat};
+          const picker = document.getElementById('popn-decoration-picker');
+          const labels = ['Left / top', 'Left / bottom', 'Center / top', 'Center / middle', 'Center / bottom', 'Right / top', 'Right / bottom'];
+          Promise.all([fetch('static/asset/deco/catalog.json').then((response) => response.ok ? response.json() : []), fetch('static/asset/deco_seat_preview/catalog.json').then((response) => response.ok ? response.json() : [])])
+            .then(([gameSeals, gameSeats]) => {
+              const official = !{JSON.stringify(officialBoxAssets)};
+              const merge = (gameItems, officialItems) => [...new Map([...gameItems, ...(officialItems || [])].map((entry) => [String(entry.id), entry])).values()];
+              const items = merge(gameSeals, official.deco_sh);
+              const seatItems = merge(gameSeats, official.deco_se);
+              const makeOptions = (select, noneText, source = items) => {
+                select.append(new Option(noneText, '0'));
+                for (const item of source) select.append(new Option(item.label, item.id));
+              };
+              for (let slot = 0; slot < 7; slot++) {
+                const select = document.createElement('select'); select.name = `seal${slot}`; select.id = `popn-deco-seal-${slot}`;
+                makeOptions(select, 'None'); select.value = String(savedSeals[slot] || 0);
+                const label = document.createElement('label'); label.htmlFor = select.id; label.textContent = labels[slot];
+                const control = document.createElement('div'); control.className = 'select is-fullwidth'; control.append(select);
+                const thumbnail = document.createElement('img'); thumbnail.className = 'popn-deco-thumb'; thumbnail.alt = `${labels[slot]} thumbnail`;
+              const updateThumbnail = () => { const item = items.find((entry) => String(entry.id) === select.value); const fallback = gameSeals.find((entry) => String(entry.id) === select.value); thumbnail.onerror = () => { if (fallback && item !== fallback) { thumbnail.onerror = null; thumbnail.src = `static/asset/${fallback.image}`; } else thumbnail.hidden = true; }; thumbnail.src = item ? `static/asset/${item.image}` : ''; thumbnail.hidden = !item; };
+                select.addEventListener('change', updateThumbnail); updateThumbnail();
+                const wrapper = document.createElement('div'); wrapper.className = 'popn-deco-slot'; wrapper.dataset.slot = String(slot); wrapper.append(label, control, thumbnail); picker.append(wrapper);
+              }
+              const seat = document.getElementById('popn-decoration-seat'); const seatThumbnail = document.getElementById('popn-decoration-seat-thumb'); makeOptions(seat, 'None', seatItems); seat.value = String(savedSeat || 0);
+              const updateSeatThumbnail = () => { const item = seatItems.find((entry) => String(entry.id) === seat.value); const fallback = gameSeats.find((entry) => String(entry.id) === seat.value); seatThumbnail.onerror = () => { if (fallback && item !== fallback) { seatThumbnail.onerror = null; seatThumbnail.src = `static/asset/${fallback.image}`; } else seatThumbnail.hidden = true; }; seatThumbnail.src = item ? `static/asset/${item.image}` : ''; seatThumbnail.hidden = !item; };
+              seat.addEventListener('change', updateSeatThumbnail); updateSeatThumbnail();
+            });
+        })();
+  .card
+    .card-header
+      p.card-header-title
+        span.icon
+          i.mdi.mdi-cellphone
+        span() Touch Panel Theme
+    .card-content
+      form(method="post" action="/emit/updatePnmTouchTheme")
+        input(type="hidden" name="refid" value=refid)
+        .popn-touch-themes#popn-touch-themes
+        .field.mt-4
+          button.button.is-primary(type="submit")
+            span.icon
+              i.mdi.mdi-content-save
+            span() Save touch panel theme
+      script.
+        (() => {
+          const currentTheme = #{decor.touch_th || 0};
+          const container = document.getElementById('popn-touch-themes');
+          Promise.all([
+            fetch('static/asset/touch_theme/catalog.json').then((response) => response.ok ? response.json() : []),
+            fetch('static/asset/custom/catalog.json').then((response) => response.ok ? response.json() : []),
+          ]).then(([gameItems, customItems]) => {
+              const official = !{JSON.stringify(officialBoxAssets)}.touch_th || [];
+              const custom = customItems.filter((entry) => entry.kind === 'touch_th');
+              const items = [...new Map([...gameItems, ...official, ...custom].map((entry) => [String(entry.id), entry])).values()].sort((a, b) => a.id - b.id);
+              for (const item of items) {
+                const label = document.createElement('label'); label.className = 'popn-touch-theme';
+                const radio = document.createElement('input'); radio.type = 'radio'; radio.name = 'touch_th'; radio.value = item.id; radio.checked = item.id === currentTheme;
+                const image = document.createElement('img'); image.src = `static/asset/${item.image}`; image.onerror = () => { image.onerror = null; image.src = `static/asset/official_preview/touch_th_${String(item.id).padStart(4, '0')}.png`; }; image.alt = item.label;
+                const text = document.createElement('span'); text.textContent = item.label;
+                label.append(radio, image, text); container.append(label);
+              }
+              if (!container.querySelector('input:checked')) {
+                const none = document.createElement('label'); none.className = 'popn-touch-theme';
+                const radio = document.createElement('input'); radio.type = 'radio'; radio.name = 'touch_th'; radio.value = '0'; radio.checked = true;
+                none.append(radio, document.createTextNode('Default theme')); container.prepend(none);
+              }
+            });
+        })();
+  .card
+    .card-header
+      p.card-header-title
+        span.icon
+          i.mdi.mdi-gamepad-variant
+        span() Play Customization
+    .card-content
+      form(method="post" action="/emit/updatePnmPlayCustomize")
+        input(type="hidden" name="refid" value=refid)
+        .columns
+          .column
+            .field
+              label.label() Lane cover
+              .control
+                .select.is-fullwidth
+                  select(name="lane_cover" id="popn-lane-cover")
+              img#popn-lane-cover-preview(style="width:100%;height:260px;object-fit:contain")
+          .column
+            .field
+              label.label() Stage back
+              .control
+                .select.is-fullwidth
+                  select(name="stage_bk" id="popn-stage-back")
+              img#popn-stage-back-preview(style="width:100%;height:260px;object-fit:contain")
+          .column
+            .field
+              label.label() Highlight effect
+              .control
+                .select.is-fullwidth
+                  select(name="highlight" id="popn-highlight")
+              img#popn-highlight-preview(style="width:100%;height:260px;object-fit:contain")
+        .field.mt-4
+          button.button.is-primary(type="submit")
+            span.icon
+              i.mdi.mdi-content-save
+            span() Save play customization
+      script.
+        (() => {
+          const bindPreview = async (selectId, imageId, catalogUrl, officialKey, currentId, customKind) => {
+            const select = document.getElementById(selectId); const image = document.getElementById(imageId);
+            const [gameItems, customItems] = await Promise.all([
+              fetch(catalogUrl).then((response) => response.ok ? response.json() : []),
+              fetch('static/asset/custom/catalog.json').then((response) => response.ok ? response.json() : []),
+            ]);
+            const officialItems = !{JSON.stringify(officialBoxAssets)}[officialKey] || [];
+            const custom = customKind ? customItems.filter((entry) => entry.kind === customKind) : [];
+            const items = [...new Map([...gameItems, ...officialItems, ...custom].map((entry) => [String(entry.id), entry])).values()].sort((a, b) => a.id - b.id);
+            select.append(new Option('Default', '0'));
+            for (const item of items) select.append(new Option(item.label, item.id));
+            select.value = String(currentId || 0);
+            const update = () => { const item = items.find((entry) => String(entry.id) === select.value); image.onerror = () => { image.onerror = null; image.src = `static/asset/official_preview/${officialKey}_${String(select.value).padStart(4, '0')}.png`; }; image.src = item ? `static/asset/${item.image}` : ''; };
+            select.addEventListener('change', update); update();
+          };
+          bindPreview('popn-lane-cover', 'popn-lane-cover-preview', 'static/asset/lane_cover/catalog.json', 'cover', #{decor.lane_cover || 0}, 'lane_cover');
+          bindPreview('popn-stage-back', 'popn-stage-back-preview', 'static/asset/stage_back/catalog.json', 'stage_bk', #{decor.stage_bk || 0});
+          bindPreview('popn-highlight', 'popn-highlight-preview', 'static/asset/highlight/catalog.json', 'hi_light', #{decor.highlight || 0});
+        })();
+  .card
+    .card-header
+      p.card-header-title
+        span.icon
+          i.mdi.mdi-image-edit
+        span() Custom IFS Builder
+    .card-content
+      .notification.is-warning.is-light
+        | The game rejects out-of-range custom IDs, so this replaces stock slot 0001 after saving a permanent .asphyxia-original backup beside it. The slot is shared by every local profile. Use Restore original to undo it, and restart the game after either operation.
+      style.
+        .popn-custom-ifs-grid { display:grid; grid-template-columns:minmax(220px, .38fr) minmax(320px, 1fr); gap:1.25rem; align-items:start; }
+        .popn-custom-crop-frame { display:flex; min-height:280px; align-items:center; justify-content:center; overflow:hidden; border:3px solid #6a75bd; border-radius:12px; background:repeating-conic-gradient(#e8e8ef 0 25%,#fff 0 50%) 50%/24px 24px; touch-action:none; }
+        #popn-custom-crop { display:block; max-width:100%; cursor:grab; }
+        #popn-custom-crop.is-dragging { cursor:grabbing; }
+        .popn-custom-status { min-height:1.5rem; white-space:pre-wrap; }
+        @media (max-width:760px) { .popn-custom-ifs-grid { grid-template-columns:1fr; } }
+      .popn-custom-ifs-grid
+        div
+          .field
+            label.label() Asset type
+            .control
+              .select.is-fullwidth
+                select#popn-custom-kind
+                  option(value="touch_th") Touch panel (1282 × 802)
+                  option(value="lane_cover") Sudden / lane cover (706 × 874)
+          .field
+            label.label() Source image
+            .file.has-name.is-fullwidth
+              label.file-label
+                input.file-input#popn-custom-file(type="file" accept="image/png,image/jpeg,image/webp")
+                span.file-cta
+                  span.file-icon
+                    i.mdi.mdi-upload
+                  span.file-label Choose image
+                span.file-name#popn-custom-file-name No image selected
+          .field
+            label.label() Zoom
+            .control
+              input.slider.is-fullwidth#popn-custom-zoom(type="range" min="100" max="400" step="1" value="100" disabled)
+          p.help Drag the image inside the frame and adjust zoom. The framed area is exported at the exact game texture size.
+        .popn-custom-crop-frame
+          canvas#popn-custom-crop(width="640" height="400")
+      .buttons.mt-4
+        button.button.is-primary#popn-custom-build(type="button" disabled)
+          span.icon
+            i.mdi.mdi-package-variant-closed-plus
+          span() Build IFS and apply
+        button.button.is-light#popn-custom-restore(type="button")
+          span.icon
+            i.mdi.mdi-backup-restore
+          span() Restore original
+      p.popn-custom-status#popn-custom-status
+      script.
+        (() => {
+          const definitions = {
+            touch_th: { width: 1282, height: 802, label: 'Touch panel' },
+            lane_cover: { width: 706, height: 874, label: 'Sudden / lane cover' },
+          };
+          const kind = document.getElementById('popn-custom-kind');
+          const file = document.getElementById('popn-custom-file');
+          const fileName = document.getElementById('popn-custom-file-name');
+          const zoom = document.getElementById('popn-custom-zoom');
+          const canvas = document.getElementById('popn-custom-crop');
+          const context = canvas.getContext('2d');
+          const build = document.getElementById('popn-custom-build');
+          const restore = document.getElementById('popn-custom-restore');
+          const status = document.getElementById('popn-custom-status');
+          const image = new Image();
+          let imageUrl = '';
+          let baseScale = 1;
+          let zoomScale = 1;
+          let offsetX = 0;
+          let offsetY = 0;
+          let pointer = null;
+
+          const definition = () => definitions[kind.value];
+          const resizeCanvas = () => {
+            const target = definition();
+            const maxWidth = 680; const maxHeight = 460; const ratio = target.width / target.height;
+            canvas.width = Math.max(1, Math.round(Math.min(maxWidth, maxHeight * ratio)));
+            canvas.height = Math.max(1, Math.round(canvas.width / ratio));
+          };
+          const clampPosition = () => {
+            if (!image.naturalWidth) return;
+            const scale = baseScale * zoomScale;
+            const width = image.naturalWidth * scale; const height = image.naturalHeight * scale;
+            offsetX = Math.min(0, Math.max(canvas.width - width, offsetX));
+            offsetY = Math.min(0, Math.max(canvas.height - height, offsetY));
+          };
+          const draw = () => {
+            context.clearRect(0, 0, canvas.width, canvas.height);
+            if (!image.naturalWidth) {
+              context.fillStyle = '#65708f'; context.font = '16px sans-serif'; context.textAlign = 'center';
+              context.fillText('Choose an image to start cropping', canvas.width / 2, canvas.height / 2);
+              return;
+            }
+            clampPosition();
+            const scale = baseScale * zoomScale;
+            context.drawImage(image, offsetX, offsetY, image.naturalWidth * scale, image.naturalHeight * scale);
+          };
+          const resetCrop = () => {
+            resizeCanvas();
+            if (image.naturalWidth) {
+              baseScale = Math.max(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight);
+              zoomScale = 1; zoom.value = '100';
+              offsetX = (canvas.width - image.naturalWidth * baseScale) / 2;
+              offsetY = (canvas.height - image.naturalHeight * baseScale) / 2;
+            }
+            draw();
+          };
+          const setZoom = (next) => {
+            if (!image.naturalWidth) return;
+            const oldScale = baseScale * zoomScale;
+            const sourceCenterX = (canvas.width / 2 - offsetX) / oldScale;
+            const sourceCenterY = (canvas.height / 2 - offsetY) / oldScale;
+            zoomScale = next;
+            const newScale = baseScale * zoomScale;
+            offsetX = canvas.width / 2 - sourceCenterX * newScale;
+            offsetY = canvas.height / 2 - sourceCenterY * newScale;
+            draw();
+          };
+
+          file.addEventListener('change', () => {
+            const selected = file.files && file.files[0];
+            if (!selected) return;
+            if (!/^image\/(png|jpeg|webp)$/.test(selected.type)) { status.className = 'popn-custom-status has-text-danger'; status.textContent = 'Choose a PNG, JPEG, or WebP image.'; return; }
+            if (selected.size > 30 * 1024 * 1024) { status.className = 'popn-custom-status has-text-danger'; status.textContent = 'The source image must be 30 MB or smaller.'; return; }
+            if (imageUrl) URL.revokeObjectURL(imageUrl);
+            imageUrl = URL.createObjectURL(selected); fileName.textContent = selected.name;
+            image.onload = () => { zoom.disabled = false; build.disabled = false; status.textContent = ''; resetCrop(); };
+            image.onerror = () => { status.className = 'popn-custom-status has-text-danger'; status.textContent = 'The browser could not decode this image.'; };
+            image.src = imageUrl;
+          });
+          kind.addEventListener('change', resetCrop);
+          zoom.addEventListener('input', () => setZoom(Number(zoom.value) / 100));
+          canvas.addEventListener('pointerdown', (event) => {
+            if (!image.naturalWidth) return;
+            pointer = { id: event.pointerId, x: event.clientX, y: event.clientY };
+            canvas.setPointerCapture(event.pointerId); canvas.classList.add('is-dragging');
+          });
+          canvas.addEventListener('pointermove', (event) => {
+            if (!pointer || pointer.id !== event.pointerId) return;
+            const rect = canvas.getBoundingClientRect();
+            offsetX += (event.clientX - pointer.x) * canvas.width / rect.width;
+            offsetY += (event.clientY - pointer.y) * canvas.height / rect.height;
+            pointer.x = event.clientX; pointer.y = event.clientY; draw();
+          });
+          const stopDragging = (event) => {
+            if (pointer && pointer.id === event.pointerId) pointer = null;
+            canvas.classList.remove('is-dragging');
+          };
+          canvas.addEventListener('pointerup', stopDragging);
+          canvas.addEventListener('pointercancel', stopDragging);
+          canvas.addEventListener('wheel', (event) => {
+            if (!image.naturalWidth) return;
+            event.preventDefault();
+            const value = Math.max(100, Math.min(400, Number(zoom.value) + (event.deltaY < 0 ? 5 : -5)));
+            zoom.value = String(value); setZoom(value / 100);
+          }, { passive: false });
+          build.addEventListener('click', async () => {
+            if (!image.naturalWidth) return;
+            const target = definition();
+            const output = document.createElement('canvas'); output.width = target.width; output.height = target.height;
+            const outputContext = output.getContext('2d'); const scale = baseScale * zoomScale;
+            outputContext.drawImage(image, offsetX * target.width / canvas.width, offsetY * target.height / canvas.height, image.naturalWidth * scale * target.width / canvas.width, image.naturalHeight * scale * target.height / canvas.height);
+            let encoded = output.toDataURL('image/webp', .92);
+            if (!encoded.startsWith('data:image/webp')) encoded = output.toDataURL('image/png');
+            build.disabled = true; status.className = 'popn-custom-status has-text-info'; status.textContent = `Building ${target.label} IFS...`;
+            try {
+              const response = await emit('buildPnmCustomIfs', { refid: '#{refid}', kind: kind.value, image: encoded });
+              const result = response && response.data ? response.data : response;
+              if (!result || result.status !== 'ok') throw new Error((result && result.message) || 'No build result was returned.');
+              status.className = 'popn-custom-status has-text-success'; status.textContent = result.message;
+            } catch (error) {
+              status.className = 'popn-custom-status has-text-danger'; status.textContent = `Build failed: ${error.message || error}`;
+            } finally { build.disabled = false; }
+          });
+          restore.addEventListener('click', async () => {
+            const target = definition();
+            if (!confirm(`Restore the original ${target.label} archive and select Default?`)) return;
+            build.disabled = true; restore.disabled = true;
+            status.className = 'popn-custom-status has-text-info'; status.textContent = `Restoring original ${target.label}...`;
+            try {
+              const response = await emit('restorePnmCustomIfs', { refid: '#{refid}', kind: kind.value });
+              const result = response && response.data ? response.data : response;
+              if (!result || result.status !== 'ok') throw new Error((result && result.message) || 'No restore result was returned.');
+              status.className = 'popn-custom-status has-text-success'; status.textContent = result.message;
+            } catch (error) {
+              status.className = 'popn-custom-status has-text-danger'; status.textContent = `Restore failed: ${error.message || error}`;
+            } finally { build.disabled = !image.naturalWidth; restore.disabled = false; }
+          });
+          resizeCanvas(); draw();
+          // Reload the current preview so it can be rebuilt without reuploading.
+          fetch('static/asset/custom/catalog.json').then((response) => response.ok ? response.json() : [])
+            .then((items) => {
+              const existing = items.find((entry) => entry.kind === kind.value);
+              if (!existing || image.naturalWidth || (file.files && file.files.length)) return;
+              image.onload = () => { zoom.disabled = false; build.disabled = false; fileName.textContent = 'Existing custom preview'; status.className = 'popn-custom-status has-text-info'; status.textContent = 'Existing custom crop loaded.'; resetCrop(); };
+              image.src = `static/asset/${existing.image}?v=${Date.now()}`;
+            }).catch(() => { /* No previous custom preview. */ });
+        })();
   .card
     .card-header
       p.card-header-title
@@ -62,3 +589,37 @@ div
         label There is a limit of 4 rivals maximum (only the 2 firsts will be used for Sunny Park and lower).
       div
         label The score sharing option also affect scores get from rivals.
+  // The catalog is generated by the Overview refresh action. Keep IDs visible
+  // when it is not available rather than showing a wrong title or character.
+  script.
+    (() => {
+      const getCatalog = (name) => fetch(`static/asset/catalog/${name}.json`).then((response) => response.ok ? response.json() : []);
+      Promise.all([getCatalog('music'), getCatalog('character')]).then(([songs, characters]) => {
+        const songById = new Map(songs.map((song) => [String(song.id), song]));
+        const characterById = new Map(characters.map((character) => [String(character.id), character]));
+        document.querySelectorAll('[data-music-id]').forEach((node) => {
+          const song = songById.get(node.dataset.musicId); if (!song) return;
+          node.textContent = `${node.dataset.rank}. ${song.title}`;
+        });
+        document.querySelectorAll('[data-music-meta]').forEach((node) => {
+          const song = songById.get(node.dataset.musicMeta); if (!song) return;
+          node.textContent = [song.genre, song.artist].filter(Boolean).join(' / ');
+        });
+        document.querySelectorAll('[data-music-tag]').forEach((node) => {
+          const song = songById.get(node.dataset.musicTag); if (song) node.textContent = song.title;
+        });
+        const preview = document.getElementById('popn-character-preview');
+        const character = preview && characterById.get(preview.dataset.characterId);
+        if (!character) return;
+        const detail = document.getElementById('popn-character-detail'); const icon = document.getElementById('popn-character-icon');
+        detail.textContent = character.name;
+        // Keep a visible broken-image marker when this dump's icon.ifs has no
+        // matching source icon; do not substitute the full-body character art.
+        icon.src = character.iconImage ? `static/asset/${character.iconImage}` : `static/asset/catalog/character/icon-missing-${character.id}.png`;
+        icon.hidden = false;
+        if (character.image) {
+          const image = document.createElement('img'); image.src = `static/asset/${character.image}`; image.alt = character.name;
+          image.style.cssText = 'width:100%;height:100%;min-height:255px;object-fit:cover;object-position:center;'; image.onerror = () => image.remove(); preview.prepend(image);
+        }
+      });
+    })();

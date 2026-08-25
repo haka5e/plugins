@@ -97,6 +97,21 @@ export const readParams = async (refid: string, version: string): Promise<Params
     return params || { collection: 'params', version, params: {} };
 }
 
+// readParams/readAchievements/readScores intentionally return defaults when a
+// document is absent. Version migration needs to distinguish that from a real,
+// already-created profile, so perform an existence check without materializing
+// any defaults.
+export const hasVersionData = async (refid: string, version: string): Promise<boolean> => {
+    const params = await DB.FindOne<Params>(refid, { collection: 'params', version });
+    if (params !== undefined && params !== null) return true;
+
+    const achievements = await DB.FindOne<Achievements>(refid, { collection: 'achievements', version });
+    if (achievements !== undefined && achievements !== null) return true;
+
+    const scores = await DB.FindOne<Scores>(refid, { collection: 'scores', version });
+    return scores !== undefined && scores !== null;
+}
+
 export const writeParams = async (refid: string, version: string, params: Params) => {
     await DB.Upsert<Params>(refid, { collection: 'params', version }, params);
 }
@@ -113,10 +128,12 @@ export const readScores = async (refid: string, version: string, forceVersion: b
                 if (objValue == undefined && srcValue != undefined) {
                     return srcValue;
                 }
+                const best = srcValue.score >= objValue.score ? srcValue : objValue;
                 return {
+                    ...best,
                     score: Math.max(objValue.score, srcValue.score),
                     cnt: objValue.cnt + srcValue.cnt,
-                    clear_type: Math.max(objValue.clear_type, srcValue.clear_type)
+                    clear_type: Math.max(objValue.clear_type || 0, srcValue.clear_type || 0)
                 }
             });
         }

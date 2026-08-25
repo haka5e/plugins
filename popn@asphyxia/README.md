@@ -1,6 +1,6 @@
 # Pop'n Music
 
-Plugin Version: **v3.0.0**
+Plugin Version: **v4.3.0**
 
 ## Supported Versions
 - pop'n music 19 Tune Street
@@ -12,10 +12,34 @@ Plugin Version: **v3.0.0**
 - pop'n music peace
 - pop'n music Kaimei riddles
 - pop'n music Unilab
+- pop'n music Jam&Fizz
+- pop'n music High Cheers
 
-Important : require minimum Asphyxia Core **v1.31**
+High Cheers support is tested with Asphyxia CORE **v1.60b**. Older game
+versions require Asphyxia CORE **v1.31** or later.
 
 ## Changelog
+
+### 4.3.0
+* WebUI Customization: Add image cropping and custom IFS building for touch panels and lane covers
+* WebUI Customization: Replace stock slot 0001 with automatic original backup and restore support
+
+### 4.2.3
+* High Cheers: Make WebUI Asset Update self-contained with a built-in IFS texture extractor
+* High Cheers: Extract music and character catalogs directly from game data
+
+### 4.2.2
+* High Cheers: Fix WebUI play data score/medal display, per-song options, and high-score handling
+* Jam&Fizz: Fix version detection, per-song option saving, repeated tutorial prompts, and profile conversion
+
+### 4.2.1
+* Save data bug fixes
+* WebUI Playdata added
+* WebUI Customization added (not fully complete)
+* WebUI Asset Update added
+
+### 4.1.0
+* Jam&Fizz: Support added
 
 ### 4.0.0
 * Unilab: Support added

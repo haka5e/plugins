@@ -43,6 +43,19 @@ export interface Scores {
       clear_type?: number,
       score: number,
       cnt: number,
+      clear_rank?: number,
+      cool?: number,
+      great?: number,
+      good?: number,
+      bad?: number,
+      combo?: number,
+      highlight?: number,
+      gauge?: number,
+      gauge_type?: number,
+      slow?: number,
+      fast?: number,
+      ex_gauge_lv?: number,
+      options?: { [key: string]: number },
     };
   };
 }
