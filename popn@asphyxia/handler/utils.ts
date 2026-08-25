@@ -44,7 +44,7 @@ export const getExtraData = (data: any, params: Params, extraData: ExtraData) =>
         }
 
         let value = _.get(data, path + fieldName + '.@content');
-        if (value == 'undefined' && value == null) {
+        if (value === undefined || value === null) {
             continue;
         }
 
@@ -97,10 +97,6 @@ export const readParams = async (refid: string, version: string): Promise<Params
     return params || { collection: 'params', version, params: {} };
 }
 
-// readParams/readAchievements/readScores intentionally return defaults when a
-// document is absent. Version migration needs to distinguish that from a real,
-// already-created profile, so perform an existence check without materializing
-// any defaults.
 export const hasVersionData = async (refid: string, version: string): Promise<boolean> => {
     const params = await DB.FindOne<Params>(refid, { collection: 'params', version });
     if (params !== undefined && params !== null) return true;
@@ -121,24 +117,50 @@ export const readScores = async (refid: string, version: string, forceVersion: b
         const score = await DB.FindOne<Scores>(refid, { collection: 'scores', version });
         return score || { collection: 'scores', version, scores: {} };
     } else {
-        let retScore = <Scores>{ collection: 'scores', version, scores: {} };
         const scores = await DB.Find<Scores>(refid, { collection: 'scores' });
-        for (const score of scores) {
-            _.mergeWith(retScore.scores, score.scores, (objValue, srcValue) => {
-                if (objValue == undefined && srcValue != undefined) {
-                    return srcValue;
-                }
-                const best = srcValue.score >= objValue.score ? srcValue : objValue;
-                return {
-                    ...best,
-                    score: Math.max(objValue.score, srcValue.score),
-                    cnt: objValue.cnt + srcValue.cnt,
-                    clear_type: Math.max(objValue.clear_type || 0, srcValue.clear_type || 0)
-                }
-            });
-        }
-        return retScore;
+        scores.sort((left, right) => String(left.version || '').localeCompare(String(right.version || '')));
+        return mergeScoreDocuments(version, scores);
     }
+}
+
+const normalizeClearType = (score: any): number => {
+    const raw = Math.max(Number(score?.clearmedal) || 0, Number(score?.clear_type) || 0);
+    if (raw >= 100) return raw;
+    if (raw <= 1) return 100;
+    return Math.min(raw, 12) * 100;
+}
+
+const mergeScoreEntry = (current: any, incoming: any) => {
+    const normalizedIncoming = {
+        ..._.cloneDeep(incoming),
+        score: Number(incoming?.score) || 0,
+        cnt: Number(incoming?.cnt) || 0,
+        clear_type: normalizeClearType(incoming),
+    };
+    if (!current) return normalizedIncoming;
+
+    const best = normalizedIncoming.score >= Number(current.score || 0)
+        ? normalizedIncoming : current;
+    const options = normalizedIncoming.options !== undefined
+        ? _.cloneDeep(normalizedIncoming.options) : _.cloneDeep(current.options);
+    const merged = {
+        ..._.cloneDeep(best),
+        score: Math.max(Number(current.score) || 0, normalizedIncoming.score),
+        cnt: (Number(current.cnt) || 0) + normalizedIncoming.cnt,
+        clear_type: Math.max(normalizeClearType(current), normalizedIncoming.clear_type),
+    };
+    if (options !== undefined) merged.options = options;
+    return merged;
+}
+
+export const mergeScoreDocuments = (version: string, documents: Scores[]): Scores => {
+    const result: Scores = { collection: 'scores', version, scores: {} };
+    for (const document of documents) {
+        for (const key in document?.scores || {}) {
+            result.scores[key] = mergeScoreEntry(result.scores[key], document.scores[key]);
+        }
+    }
+    return result;
 }
 
 export const writeScores = async (refid: string, version: string, scores: Scores) => {
@@ -224,36 +246,38 @@ const doConvert = async (profile: ProfileDoc<any>): Promise<ProfileDoc<Profile>>
         }
     }
 
-    // Update profile
-    const newProfile = await (await DB.Upsert<Profile>(profile.__refid, { collection: 'profile' }, { collection: 'profile', name: profile.name, dataVersion: 2 })).docs[0];
-
-    // Update scores
-    let scoresData: Scores = { collection: 'scores', version: 'v25', scores: {} };
     const oldScores = await DB.Find<any>(profile.__refid, { collection: 'scores' });
-    for (const oldScore of oldScores) {
-        for (const key in oldScore.scores) {
-            scoresData.scores[key] = {
-                score: oldScore.scores[key].score,
-                cnt: oldScore.scores[key].cnt,
-                clear_type: {
-                    0: 100,
-                    1: 100,
-                    2: 200,
-                    3: 300,
-                    4: 400,
-                    5: 500,
-                    6: 600,
-                    7: 700,
-                    8: 800,
-                    9: 900,
-                    10: 1000,
-                    11: 1100,
-                }[Math.max(oldScore.scores[key].clearmedal || 0, oldScore.scores[key].clear_type || 0)]
-            };
-        }
+    const legacyScores = oldScores.filter((score: any) => !score.version);
+    const scoresByVersion: { [version: string]: Scores[] } = {};
+    for (const oldScore of oldScores.filter((score: any) => score.version)) {
+        const version = String(oldScore.version);
+        (scoresByVersion[version] ||= []).push(oldScore);
     }
-    await DB.Remove(profile.__refid, { collection: 'scores' });
-    await DB.Insert(profile.__refid, scoresData);
+    for (const version in scoresByVersion) {
+        if (version == 'v25' && legacyScores.length) continue;
+        const merged = mergeScoreDocuments(version, scoresByVersion[version]);
+        await DB.Upsert<Scores>(profile.__refid, { collection: 'scores', version }, merged);
+    }
+    if (legacyScores.length) {
+        const existing = await DB.FindOne<Scores>(profile.__refid, { collection: 'scores', version: 'v25' });
+        if (!(existing as any)?.legacyMigrationComplete) {
+            const merged = mergeScoreDocuments('v25', [
+                existing || { collection: 'scores', version: 'v25', scores: {} },
+                ...legacyScores,
+            ]);
+            (merged as any).legacyMigrationComplete = true;
+            await DB.Upsert<Scores>(profile.__refid, { collection: 'scores', version: 'v25' }, merged);
+        }
+        await DB.Remove(profile.__refid, { collection: 'scores', version: { $exists: false } });
+    }
+
+    const convertedProfile: Profile = {
+        collection: 'profile',
+        name: profile.name,
+        friendId: profile.friendId || await generateFriendId(),
+        dataVersion: 2,
+    };
+    const newProfile = await (await DB.Upsert<Profile>(profile.__refid, { collection: 'profile' }, convertedProfile)).docs[0];
 
     return newProfile;
 }

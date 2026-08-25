@@ -4,7 +4,7 @@ import * as sunny from "./handler/sunny";
 import * as lapistoria from "./handler/lapistoria";
 import * as eclale from "./handler/eclale";
 import * as usaneko from "./handler/usaneko";
-import { buildPopnCustomIfs, clearPopnGeneratedAssets, getPopnAssetStorage, getPopnAssetUpdateLog, restorePopnCustomIfs, syncPopnDecorationAssets } from './handler/webui';
+import { buildPopnCustomIfs, clearPopnGeneratedAssets, getPopnAssetStorage, getPopnAssetUpdateLog, getPopnCustomIfsCatalog, restorePopnCustomIfs, syncPopnDecorationAssets } from './handler/webui';
 import { Rivals } from "./models/common";
 
 const getVersion = (req: any) => {
@@ -44,19 +44,12 @@ export function register() {
     default: '',
   });
 
-  // M39 rejects CORE's default `<item/>` response for message.get because
-  // its message receiver requires every item to have a `name` attribute.
-  // An empty message list is represented by an empty `message` node instead.
   R.Route(`message.get`, async (_req, _data, send) => {
     return send.object({
       message: K.ATTR({ expire: "300", status: "0" }),
     });
   });
 
-  // High Cheers asks for local3 after card registration. CORE v1.60b does not
-  // advertise this newer service, so the game aborts before it can issue the
-  // request. Advertise it only for the M39 family; its concrete methods are
-  // handled below by the plugin fallback while we implement them.
   R.ExtraModuleHandler((model) =>
     model.startsWith('M39') ? ['local3'] : []
   );
@@ -67,11 +60,9 @@ export function register() {
 
   R.WebUIEvent('getPnmAssetUpdateLog', getPopnAssetUpdateLog);
   R.WebUIEvent('getPnmAssetStorage', getPopnAssetStorage);
+  R.WebUIEvent('getPnmCustomIfsCatalog', getPopnCustomIfsCatalog);
   R.WebUIEvent('clearPnmGeneratedAssets', clearPopnGeneratedAssets);
 
-  // High Cheers exposes the selected profile decoration through account.item_*
-  // even though the cabinet has no menu to change it. Keep this WebUI-only
-  // setting in the M39 profile parameters, like the official web service.
   R.WebUIEvent('updatePnmDecoration', async (data: any) => {
     const refid = String(data.refid || '').trim();
     const seals = Array.from({ length: 7 }, (_, index) => Number.parseInt(String(data[`seal${index}`] || 0), 10));
@@ -86,7 +77,6 @@ export function register() {
       params: {},
     };
     params.params = params.params || {};
-    // Actual M39 player.read customize fields.
     seals.forEach((id, index) => params.params[`seal_${index}`] = id);
     params.params.seat = seat;
     params.params.profile_item_type = seals[0] === 0 ? 0 : 3;
@@ -104,7 +94,6 @@ export function register() {
     if (!refid || !Number.isInteger(touchTheme) || touchTheme < 0 || touchTheme > 9999) return;
     const params = await DB.FindOne<any>(refid, { collection: 'params', version: 'v29' }) || { collection: 'params', version: 'v29', params: {} };
     params.params = params.params || {};
-    // utils.addExtraData maps this value into player.read/customize.touch_th.
     params.params.touch_th = touchTheme;
     await DB.Upsert(refid, { collection: 'params', version: 'v29' }, params);
   });

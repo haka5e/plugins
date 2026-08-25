@@ -1,12 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import * as os from 'os';
 import * as https from 'https';
-import { execFile } from 'child_process';
 import { createHash } from 'crypto';
-import { promisify } from 'util';
-import { extractIfsTextures } from './ifs_texture';
-
-const execFileAsync = promisify(execFile);
+import { extractIfsTextures, replaceIfsTexture } from './ifs_texture';
 
 type DecorationAsset = { id: number; image: string; label: string };
 type MusicCatalogEntry = { id: number; title: string; genre: string; artist: string; chara1?: number; chara2?: number };
@@ -17,7 +14,6 @@ type CustomIfsDefinition = {
   folder: string;
   prefix: string;
   profileField: 'touch_th' | 'lane_cover';
-  templateId: number;
   customId: number;
   width: number;
   height: number;
@@ -28,6 +24,9 @@ type CustomIfsRegistryEntry = {
   label: string;
   image: string;
   updatedAt: string;
+  game?: string;
+  originalHash?: string;
+  installedHash?: string;
 };
 type CustomIfsRegistry = { version: 1; assets: Record<string, CustomIfsRegistryEntry> };
 
@@ -37,7 +36,6 @@ const CUSTOM_IFS_DEFINITIONS: Record<CustomIfsKind, CustomIfsDefinition> = {
     folder: 'touch_th',
     prefix: 'touch_th',
     profileField: 'touch_th',
-    templateId: 1,
     customId: 1,
     width: 1282,
     height: 802,
@@ -47,13 +45,12 @@ const CUSTOM_IFS_DEFINITIONS: Record<CustomIfsKind, CustomIfsDefinition> = {
     folder: 'cover',
     prefix: 'cover',
     profileField: 'lane_cover',
-    templateId: 1,
     customId: 1,
     width: 706,
     height: 874,
   },
 };
-const CUSTOM_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+const CUSTOM_IFS_TEMP_PREFIX = path.join(os.tmpdir(), 'popn-custom-ifs-');
 
 const assetUpdateLogBuffer: string[] = [];
 const appendAssetUpdateLog = (message: string): void => {
@@ -64,6 +61,11 @@ const appendAssetUpdateLog = (message: string): void => {
 export const getPopnAssetUpdateLog = async (_data: any, send?: WebUISend) => send?.json({ logs: assetUpdateLogBuffer });
 
 const getAssetRoot = (): string => path.resolve('plugins', 'popn@asphyxia', 'webui', 'asset');
+const resolveAssetPath = (relative: string): string | null => {
+  const root = getAssetRoot();
+  const resolved = path.resolve(root, relative);
+  return resolved.startsWith(`${root}${path.sep}`) ? resolved : null;
+};
 const directorySize = (directory: string): number => {
   if (!fs.existsSync(directory)) return 0;
   let total = 0;
@@ -85,9 +87,6 @@ export const clearPopnGeneratedAssets = async (_data: any, send?: WebUISend) => 
   send?.json({ status: 'ok', bytes: directorySize(root), logs: assetUpdateLogBuffer });
 };
 
-// CORE's embedded Node build can be compiled without ICU's Shift-JIS table.
-// Never let that optional decoder abort the whole asset refresh: ASCII titles
-// remain readable and a dumped XML catalogue can still override the fallback.
 const decodeShiftJis = (bytes: Buffer): string => {
   try {
     return U.DecodeString(bytes, 'shift_jis');
@@ -99,35 +98,65 @@ const decodeShiftJis = (bytes: Buffer): string => {
   }
 };
 
+const isCompletePng = (data: Buffer): boolean => {
+  if (data.length < 20 || !data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return false;
+  let offset = 8;
+  while (offset + 12 <= data.length) {
+    const size = data.readUInt32BE(offset);
+    const end = offset + 12 + size;
+    if (end > data.length) return false;
+    if (data.toString('ascii', offset + 4, offset + 8) === 'IEND') return size === 0 && end === data.length;
+    offset = end;
+  }
+  return false;
+};
+
 const downloadFile = async (url: string, output: string, redirects = 0): Promise<void> => {
   if (redirects > 4) throw new Error(`Too many redirects for ${url}`);
   await new Promise<void>((resolve, reject) => {
+    const temporary = `${output}.download-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    let settled = false;
+    const finish = (error?: unknown) => {
+      if (settled) return;
+      settled = true;
+      try { if (fs.existsSync(temporary)) fs.rmSync(temporary, { force: true }); } catch {}
+      if (error) reject(error);
+      else resolve();
+    };
     const request = https.get(url, (response) => {
       const status = response.statusCode || 0;
       if (status >= 300 && status < 400 && response.headers.location) {
         response.resume();
         const next = new URL(response.headers.location, url).toString();
-        downloadFile(next, output, redirects + 1).then(resolve, reject);
+        downloadFile(next, output, redirects + 1).then(() => finish(), finish);
         return;
       }
       if (status !== 200) {
         response.resume();
-        reject(new Error(`HTTP ${status} for ${url}`));
+        finish(new Error(`HTTP ${status} for ${url}`));
         return;
       }
-      const stream = fs.createWriteStream(output);
+      const stream = fs.createWriteStream(temporary);
       response.pipe(stream);
-      stream.on('finish', () => stream.close(() => resolve()));
-      stream.on('error', reject);
+      response.on('aborted', () => finish(new Error(`Download interrupted for ${url}`)));
+      response.on('error', finish);
+      stream.on('finish', () => stream.close(() => {
+        try {
+          const downloaded = fs.readFileSync(temporary);
+          if (output.toLowerCase().endsWith('.png') && !isCompletePng(downloaded)) {
+            throw new Error(`Invalid PNG from ${url}`);
+          }
+          installFileAtomically(temporary, output);
+          finish();
+        } catch (error) { finish(error); }
+      }));
+      stream.on('error', finish);
     });
     request.setTimeout(20000, () => request.destroy(new Error(`Timed out downloading ${url}`)));
-    request.on('error', reject);
+    request.on('error', finish);
   });
 };
 
-// The official Pika Pika Pop'n Box pages publish these same thumbnail IDs.
-// Keep the WebUI offline after Asset Update by copying successful responses
-// into official_box rather than hot-linking the e-amusement site at render time.
 const officialBoxThumbnailRanges: Record<string, Array<[number, number]>> = {
   stage_bk: [[1, 21]],
   hi_light: [[1, 21]],
@@ -141,7 +170,6 @@ const assetId = (id: number): string => id.toString().padStart(4, '0');
 const downloadOfficialBoxThumbnails = async (assetRoot: string, log: (message: string) => void): Promise<number> => {
   const outputRoot = path.join(assetRoot, 'official_box');
   fs.mkdirSync(outputRoot, { recursive: true });
-  // Discard thumbnails produced by the obsolete off-by-one mapping.
   const decorationFormatMarker = path.join(outputRoot, '.deco-numbering-v2');
   if (!fs.existsSync(decorationFormatMarker)) {
     for (const name of fs.readdirSync(outputRoot)) {
@@ -149,8 +177,6 @@ const downloadOfficialBoxThumbnails = async (assetRoot: string, log: (message: s
     }
     fs.writeFileSync(decorationFormatMarker, 'v2');
   }
-  // Touch-panel Box files use the same one-based IDs as the game. Clear the
-  // previous zero-based cache once so each option previews the item it saves.
   const touchFormatMarker = path.join(outputRoot, '.touch-numbering-v2');
   if (!fs.existsSync(touchFormatMarker)) {
     for (const name of fs.readdirSync(outputRoot)) {
@@ -163,15 +189,13 @@ const downloadOfficialBoxThumbnails = async (assetRoot: string, log: (message: s
   for (const [type, ranges] of Object.entries(officialBoxThumbnailRanges)) {
     for (const [from, to] of ranges) for (let id = from; id <= to; id++) {
       const output = path.join(outputRoot, `${type}_${assetId(id)}.png`);
-      if (fs.existsSync(output) && fs.statSync(output).size > 0) cached++;
+      if (fs.existsSync(output) && isCompletePng(fs.readFileSync(output))) cached++;
       else pending.push({ type, id });
     }
   }
   log(`Official item thumbnails: ${cached} cached, ${pending.length} to fetch.`);
   let downloaded = 0;
   let unavailable = 0;
-  // A bounded worker pool keeps refresh responsive and avoids opening hundreds
-  // of requests at once while trying the Box volume that owns each item.
   let cursor = 0;
   const worker = async () => {
     while (cursor < pending.length) {
@@ -216,8 +240,6 @@ const listPngFiles = (dir: string): string[] => {
 
 const decodeXmlText = (file: string): string => {
   const bytes = fs.readFileSync(file);
-  // Omnimix databases are normally Shift-JIS. TextDecoder also handles the
-  // UTF-8 files commonly produced by newer dumpers when a BOM is present.
   if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return bytes.toString('utf8');
   return decodeShiftJis(bytes);
 };
@@ -460,35 +482,6 @@ export const extractM39MusicCatalog = (gameRoot: string): MusicCatalogEntry[] =>
   return catalog;
 };
 
-const findPortablePython = (): { executable: string; sitePackages: string } | null => {
-  // CORE can run plugins from either asphyxia_160b or its plugins directory.
-  // Probe both layouts so the asset refresh does not depend on the launch CWD.
-  const toolRoot = [
-    path.resolve(process.cwd(), '.tools', 'ifs-preview'),
-    path.resolve(process.cwd(), '..', '.tools', 'ifs-preview'),
-    path.resolve(process.cwd(), '..', '..', '.tools', 'ifs-preview'),
-  ].find((candidate) => fs.existsSync(path.join(candidate, 'python')) && fs.existsSync(path.join(candidate, 'cache', 'archive-v0')));
-  if (!toolRoot) return null;
-  const pythonRoot = path.join(toolRoot, 'python');
-  const archiveRoot = path.join(toolRoot, 'cache', 'archive-v0');
-  const executables: string[] = [];
-  const findPython = (dir: string) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const entryPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) findPython(entryPath);
-      else if (entry.isFile() && entry.name.toLowerCase() === 'python.exe') executables.push(entryPath);
-    }
-  };
-  findPython(pythonRoot);
-  const executable = executables.find((file) => !file.includes(`${path.sep}venv${path.sep}`));
-  if (!executable) return null;
-  for (const archive of fs.readdirSync(archiveRoot)) {
-    const sitePackages = path.join(archiveRoot, archive, 'Lib', 'site-packages');
-    if (fs.existsSync(path.join(sitePackages, 'ifstools'))) return { executable, sitePackages };
-  }
-  return null;
-};
-
 const getCustomIfsRoot = (): string => path.resolve('plugins', 'popn@asphyxia', 'custom_assets');
 const getCustomIfsRegistryPath = (): string => path.join(getCustomIfsRoot(), 'registry.json');
 const findGameDecoRoot = (gameRoot: string): string | null => [
@@ -500,44 +493,73 @@ const readCustomIfsRegistry = (): CustomIfsRegistry => {
   try {
     const parsed = JSON.parse(fs.readFileSync(getCustomIfsRegistryPath(), 'utf8'));
     if (parsed && parsed.version === 1 && parsed.assets && typeof parsed.assets === 'object') return parsed;
-  } catch { /* A missing or damaged registry is rebuilt as assets are uploaded. */ }
+  } catch {}
   return { version: 1, assets: {} };
 };
 
 const writeCustomIfsRegistry = (registry: CustomIfsRegistry): void => {
   const root = getCustomIfsRoot();
   fs.mkdirSync(root, { recursive: true });
-  fs.writeFileSync(getCustomIfsRegistryPath(), JSON.stringify(registry, null, 2));
+  writeFileAtomically(getCustomIfsRegistryPath(), Buffer.from(JSON.stringify(registry, null, 2)));
+  const oldCatalog = path.join(getAssetRoot(), 'custom', 'catalog.json');
+  try { if (fs.existsSync(oldCatalog)) fs.rmSync(oldCatalog, { force: true }); } catch {}
+};
 
-  // Keep a browser-facing catalogue separate from the private registry. It
-  // contains no refids and survives normal generated-preview cache refreshes.
-  const publicRoot = path.join(getAssetRoot(), 'custom');
-  fs.mkdirSync(publicRoot, { recursive: true });
-  const entries = Object.values(registry.assets)
-    .filter((entry) => fs.existsSync(path.join(getAssetRoot(), entry.image)))
+const customIfsGameId = (decoRoot: string): string => createHash('sha256').update(path.resolve(decoRoot)).digest('hex').slice(0, 20);
+const customIfsRegistryKey = (kind: CustomIfsKind, decoRoot: string): string => `${kind}:${customIfsGameId(decoRoot)}`;
+const fileHash = (file: string): string => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+
+export const getPopnCustomIfsCatalog = async (_data: any, send?: WebUISend) => {
+  const configuredRoot = String(U.GetConfig('popn_m39_root_dir') || '').trim();
+  const decoRoot = configuredRoot ? findGameDecoRoot(path.resolve(configuredRoot)) : null;
+  if (!decoRoot) return send?.json([]);
+  const game = customIfsGameId(decoRoot);
+  const entries = Object.entries(readCustomIfsRegistry().assets)
+    .filter(([key, entry]) => { const image = resolveAssetPath(entry.image); return key.endsWith(`:${game}`) && image !== null && fs.existsSync(image); })
+    .map(([_key, entry]) => ({ kind: entry.kind, id: entry.id, label: entry.label, image: entry.image, updatedAt: entry.updatedAt }))
     .sort((a, b) => a.kind.localeCompare(b.kind) || a.id - b.id);
-  fs.writeFileSync(path.join(publicRoot, 'catalog.json'), JSON.stringify(entries, null, 2));
+  return send?.json(entries);
 };
 
-const customIfsRegistryKey = (kind: CustomIfsKind, decoRoot: string): string => {
-  // A stock slot is shared by every profile using the same game dump.
-  const game = createHash('sha256').update(path.resolve(decoRoot)).digest('hex').slice(0, 20);
-  return `${kind}:${game}`;
-};
-
-const installFileAtomically = (source: string, destination: string): void => {
+function installFileAtomically(source: string, destination: string): void {
   const temporary = `${destination}.asphyxia-new`;
   const backup = `${destination}.asphyxia-backup`;
+  if (fs.existsSync(backup)) {
+    if (fs.existsSync(destination)) fs.rmSync(backup, { force: true });
+    else fs.renameSync(backup, destination);
+  }
   fs.copyFileSync(source, temporary);
   try {
-    if (fs.existsSync(backup)) fs.rmSync(backup, { force: true });
     if (fs.existsSync(destination)) fs.renameSync(destination, backup);
     fs.renameSync(temporary, destination);
-    if (fs.existsSync(backup)) fs.rmSync(backup, { force: true });
   } catch (error) {
     if (!fs.existsSync(destination) && fs.existsSync(backup)) fs.renameSync(backup, destination);
     if (fs.existsSync(temporary)) fs.rmSync(temporary, { force: true });
     throw error;
+  }
+  if (fs.existsSync(backup)) {
+    try { fs.rmSync(backup, { force: true }); } catch {}
+  }
+}
+
+function writeFileAtomically(destination: string, data: Buffer): void {
+  const staging = `${destination}.asphyxia-write-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  fs.writeFileSync(staging, data);
+  try { installFileAtomically(staging, destination); }
+  finally {
+    if (fs.existsSync(staging)) fs.rmSync(staging, { force: true });
+  }
+}
+
+const validateCustomIfsArchive = (archive: string, stem: string, width: number, height: number): void => {
+  const temporary = fs.mkdtempSync(CUSTOM_IFS_TEMP_PREFIX);
+  try {
+    const image = extractIfsTextures(archive, temporary).find((file) => path.basename(file) === `${stem}.png`);
+    if (!image) throw new Error(`IFS texture ${stem} was not found.`);
+    const png = fs.readFileSync(image);
+    if (png.length < 24 || png.readUInt32BE(16) !== width || png.readUInt32BE(20) !== height) throw new Error('IFS texture dimensions are invalid.');
+  } finally {
+    try { fs.rmSync(temporary, { recursive: true, force: true }); } catch {}
   }
 };
 
@@ -550,6 +572,15 @@ export const buildPopnCustomIfs = async (data: any, send?: WebUISend) => {
   }
   customIfsBuildInProgress = true;
   let buildRoot = '';
+  let installedArchiveForRollback = '';
+  let archiveRollback = '';
+  let archiveChanged = false;
+  let previewForRollback = '';
+  let previewBefore: Buffer | null = null;
+  let previewChanged = false;
+  let registryBefore: CustomIfsRegistry | null = null;
+  let registryChanged = false;
+  let committed = false;
   try {
     const refid = String(data?.refid || '').trim();
     const kind = String(data?.kind || '') as CustomIfsKind;
@@ -558,96 +589,80 @@ export const buildPopnCustomIfs = async (data: any, send?: WebUISend) => {
     if (!definition) throw new Error('Unsupported custom IFS type.');
 
     const encoded = String(data?.image || '');
-    const match = /^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(encoded);
-    if (!match) throw new Error('Upload a PNG, JPEG, or WebP image.');
+    const match = /^data:image\/png;base64,([A-Za-z0-9+/]+={0,2})$/.exec(encoded);
+    if (!match) throw new Error('The cropped image data is invalid.');
     const image = Buffer.from(match[1], 'base64');
-    if (image.length === 0 || image.length > CUSTOM_IMAGE_MAX_BYTES) throw new Error('The cropped image is empty or larger than 10 MB.');
+    if (image.length === 0 || image.length > 10 * 1024 * 1024) throw new Error('The cropped PNG is empty or larger than 10 MB.');
 
     const configuredRoot = String(U.GetConfig('popn_m39_root_dir') || '').trim();
     const gameRoot = configuredRoot ? path.resolve(configuredRoot) : '';
     const decoRoot = gameRoot ? findGameDecoRoot(gameRoot) : null;
     if (!decoRoot) throw new Error('Configure a valid Game Data Directory first.');
 
-    const python = findPortablePython();
-    if (!python) throw new Error('Bundled ifstools/Pillow runtime was not found.');
-
     const registry = readCustomIfsRegistry();
+    registryBefore = JSON.parse(JSON.stringify(registry));
     const registryKey = customIfsRegistryKey(kind, decoRoot);
     const id = definition.customId;
     const targetStem = `${definition.prefix}${assetId(id)}`;
-    const templateStem = `${definition.prefix}${assetId(definition.templateId)}`;
     const sourceDirectory = path.join(decoRoot, definition.folder);
     const installedArchive = path.join(sourceDirectory, `${targetStem}.ifs`);
+    installedArchiveForRollback = installedArchive;
     const originalBackup = `${installedArchive}.asphyxia-original`;
+    if (!fs.existsSync(installedArchive)) throw new Error(`Stock archive ${path.basename(installedArchive)} was not found.`);
     if (!fs.existsSync(originalBackup)) {
-      if (!fs.existsSync(installedArchive)) throw new Error(`Stock archive ${path.basename(installedArchive)} was not found.`);
-      fs.copyFileSync(installedArchive, originalBackup);
+      installFileAtomically(installedArchive, originalBackup);
+    }
+    const installedHash = fileHash(installedArchive);
+    const originalHash = fileHash(originalBackup);
+    const existingEntry = registry.assets[registryKey];
+    if (existingEntry?.originalHash && existingEntry.originalHash !== originalHash) throw new Error('The original IFS backup has changed. Verify the game files before rebuilding.');
+    if (existingEntry?.installedHash && installedHash !== existingEntry.installedHash && installedHash !== originalHash) {
+      throw new Error('The installed IFS changed outside the plugin. Restore or verify the game files before rebuilding.');
+    }
+    if (!existingEntry && installedHash !== originalHash) {
+      throw new Error('The installed IFS does not match its existing backup. Verify the game files before rebuilding.');
     }
 
-    const customRoot = getCustomIfsRoot();
-    fs.mkdirSync(customRoot, { recursive: true });
-    buildRoot = fs.mkdtempSync(path.join(customRoot, 'build-'));
-    const uploadedImage = path.join(buildRoot, 'upload');
-    fs.writeFileSync(uploadedImage, image);
-    // Always build from the pristine backup. Rebuilding a custom texture must
-    // never use the previously modified archive as its template.
-    const template = path.join(buildRoot, `${templateStem}.ifs`);
-    fs.copyFileSync(originalBackup, template);
-
-    const ifstoolsMain = 'from ifstools.ifstools import main; main()';
-    const pythonEnvironment = { ...process.env, PYTHONPATH: python.sitePackages };
-    await execFileAsync(python.executable, ['-c', ifstoolsMain, '-y', '--silent', '-o', buildRoot, template], {
-      timeout: 120000,
-      env: pythonEnvironment,
-    });
-
-    const unpacked = path.join(buildRoot, `${templateStem}_ifs`);
-    const targetUnpacked = path.join(buildRoot, `${targetStem}_ifs`);
-    const templateImage = path.join(unpacked, 'tex', `${templateStem}.png`);
-    const textureList = path.join(unpacked, 'tex', 'texturelist.xml');
-    if (!fs.existsSync(templateImage) || !fs.existsSync(textureList)) throw new Error('The template IFS has an unsupported texture layout.');
-
-    const targetImage = path.join(unpacked, 'tex', `${targetStem}.png`);
-    const normalizeImage = [
-      'import sys',
-      'from PIL import Image, ImageOps',
-      'source, output, width, height = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])',
-      'image = Image.open(source)',
-      'image.load()',
-      'image = ImageOps.fit(image.convert("RGBA"), (width, height), method=Image.Resampling.LANCZOS)',
-      'image.save(output, "PNG", optimize=True)',
-    ].join('\n');
-    await execFileAsync(python.executable, ['-c', normalizeImage, uploadedImage, targetImage, String(definition.width), String(definition.height)], {
-      timeout: 120000,
-      env: pythonEnvironment,
-    });
-    if (targetImage !== templateImage && fs.existsSync(templateImage)) fs.rmSync(templateImage, { force: true });
-
-    const textureXml = fs.readFileSync(textureList, 'utf8');
-    if (!textureXml.includes(`name="${templateStem}"`)) throw new Error('The template texture name was not found.');
-    fs.writeFileSync(textureList, textureXml.split(`name="${templateStem}"`).join(`name="${targetStem}"`));
-    if (unpacked !== targetUnpacked) fs.renameSync(unpacked, targetUnpacked);
-
-    await execFileAsync(python.executable, ['-c', ifstoolsMain, '-y', '--silent', '-o', buildRoot, targetUnpacked], {
-      timeout: 120000,
-      env: pythonEnvironment,
-    });
+    buildRoot = fs.mkdtempSync(CUSTOM_IFS_TEMP_PREFIX);
     const builtArchive = path.join(buildRoot, `${targetStem}.ifs`);
-    if (!fs.existsSync(builtArchive) || fs.statSync(builtArchive).size < 64) throw new Error('ifstools did not create a valid archive.');
+    const previewImage = replaceIfsTexture(
+      originalBackup,
+      builtArchive,
+      targetStem,
+      definition.width,
+      definition.height,
+      image,
+    );
+    if (!fs.existsSync(builtArchive) || fs.statSync(builtArchive).size < 64) throw new Error('The IFS builder did not create a valid archive.');
+    const verifiedImage = extractIfsTextures(builtArchive, path.join(buildRoot, 'verify'))
+      .find((file) => path.basename(file) === `${targetStem}.png`);
+    if (!verifiedImage || !fs.readFileSync(verifiedImage).equals(previewImage)) throw new Error('The rebuilt IFS failed texture verification.');
+    const builtHash = fileHash(builtArchive);
 
+    archiveRollback = path.join(buildRoot, 'installed-before.ifs');
+    fs.copyFileSync(installedArchive, archiveRollback);
     installFileAtomically(builtArchive, installedArchive);
+    archiveChanged = true;
 
-    const previewRelative = `custom/${kind}/${assetId(id)}.png`;
+    const game = customIfsGameId(decoRoot);
+    const previewRelative = `custom/${kind}/${game}_${assetId(id)}.png`;
     const preview = path.join(getAssetRoot(), previewRelative);
+    previewForRollback = preview;
+    previewBefore = fs.existsSync(preview) ? fs.readFileSync(preview) : null;
     fs.mkdirSync(path.dirname(preview), { recursive: true });
-    fs.copyFileSync(path.join(targetUnpacked, 'tex', `${targetStem}.png`), preview);
+    previewChanged = true;
+    writeFileAtomically(preview, previewImage);
     registry.assets[registryKey] = {
       kind,
       id,
       label: `${definition.label} ${assetId(id)}`,
       image: previewRelative,
       updatedAt: new Date().toISOString(),
+      game,
+      originalHash,
+      installedHash: builtHash,
     };
+    registryChanged = true;
     writeCustomIfsRegistry(registry);
 
     const params = await DB.FindOne<any>(refid, { collection: 'params', version: 'v29' }) || {
@@ -656,6 +671,7 @@ export const buildPopnCustomIfs = async (data: any, send?: WebUISend) => {
     params.params = params.params || {};
     params.params[definition.profileField] = id;
     await DB.Upsert(refid, { collection: 'params', version: 'v29' }, params);
+    committed = true;
 
     appendAssetUpdateLog(`CUSTOM IFS: built ${path.basename(installedArchive)} for ${definition.label}.`);
     send?.json({
@@ -668,14 +684,30 @@ export const buildPopnCustomIfs = async (data: any, send?: WebUISend) => {
       message: `${definition.label} replaced stock slot ${assetId(id)} and was selected. Restart the game before using it.`,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    let message = error instanceof Error ? error.message : String(error);
+    if (!committed) {
+      const rollbackErrors: string[] = [];
+      if (archiveChanged && archiveRollback && installedArchiveForRollback) {
+        try { installFileAtomically(archiveRollback, installedArchiveForRollback); } catch (rollbackError) { rollbackErrors.push(String(rollbackError)); }
+      }
+      if (previewChanged && previewForRollback) {
+        try {
+          if (previewBefore) writeFileAtomically(previewForRollback, previewBefore);
+          else if (fs.existsSync(previewForRollback)) fs.rmSync(previewForRollback, { force: true });
+        } catch (rollbackError) { rollbackErrors.push(String(rollbackError)); }
+      }
+      if (registryChanged && registryBefore) {
+        try { writeCustomIfsRegistry(registryBefore); } catch (rollbackError) { rollbackErrors.push(String(rollbackError)); }
+      }
+      if (rollbackErrors.length) message += ` Rollback failed: ${rollbackErrors.join('; ')}`;
+    }
     appendAssetUpdateLog(`ERROR custom IFS: ${message}`);
     send?.json({ status: 'error', message });
   } finally {
-    if (buildRoot && buildRoot.startsWith(`${getCustomIfsRoot()}${path.sep}`) && fs.existsSync(buildRoot)) {
-      fs.rmSync(buildRoot, { recursive: true, force: true });
-    }
-    customIfsBuildInProgress = false;
+    try {
+      if (buildRoot && buildRoot.startsWith(CUSTOM_IFS_TEMP_PREFIX) && fs.existsSync(buildRoot)) fs.rmSync(buildRoot, { recursive: true, force: true });
+    } catch {}
+    finally { customIfsBuildInProgress = false; }
   }
 };
 
@@ -685,6 +717,16 @@ export const restorePopnCustomIfs = async (data: any, send?: WebUISend) => {
     return;
   }
   customIfsBuildInProgress = true;
+  let workRoot = '';
+  let installedArchiveForRollback = '';
+  let archiveRollback = '';
+  let archiveChanged = false;
+  let previewForRollback = '';
+  let previewBefore: Buffer | null = null;
+  let previewChanged = false;
+  let registryBefore: CustomIfsRegistry | null = null;
+  let registryChanged = false;
+  let committed = false;
   try {
     const refid = String(data?.refid || '').trim();
     const kind = String(data?.kind || '') as CustomIfsKind;
@@ -700,18 +742,40 @@ export const restorePopnCustomIfs = async (data: any, send?: WebUISend) => {
     const id = definition.customId;
     const stem = `${definition.prefix}${assetId(id)}`;
     const installedArchive = path.join(decoRoot, definition.folder, `${stem}.ifs`);
+    installedArchiveForRollback = installedArchive;
     const originalBackup = `${installedArchive}.asphyxia-original`;
+    if (!fs.existsSync(installedArchive)) throw new Error(`${path.basename(installedArchive)} was not found.`);
     if (!fs.existsSync(originalBackup)) throw new Error(`No original backup exists for ${path.basename(installedArchive)}.`);
-    installFileAtomically(originalBackup, installedArchive);
+    validateCustomIfsArchive(originalBackup, stem, definition.width, definition.height);
 
     const registry = readCustomIfsRegistry();
+    registryBefore = JSON.parse(JSON.stringify(registry));
     const registryKey = customIfsRegistryKey(kind, decoRoot);
     const current = registry.assets[registryKey];
+    const installedHash = fileHash(installedArchive);
+    const originalHash = fileHash(originalBackup);
+    if (current?.originalHash && current.originalHash !== originalHash) throw new Error('The original IFS backup has changed. Verify the game files before restoring.');
+    if (current?.installedHash && installedHash !== current.installedHash && installedHash !== originalHash) {
+      throw new Error('The installed IFS changed outside the plugin. Verify the game files before restoring.');
+    }
+    if (!current && installedHash !== originalHash) throw new Error('The installed IFS is not tracked by this plugin. Verify the game files before restoring.');
+
+    workRoot = fs.mkdtempSync(CUSTOM_IFS_TEMP_PREFIX);
+    archiveRollback = path.join(workRoot, 'installed-before.ifs');
+    fs.copyFileSync(installedArchive, archiveRollback);
+    installFileAtomically(originalBackup, installedArchive);
+    archiveChanged = true;
+
     if (current) {
-      const preview = path.resolve(getAssetRoot(), current.image);
-      if (preview.startsWith(`${getAssetRoot()}${path.sep}`) && fs.existsSync(preview)) fs.rmSync(preview, { force: true });
+      const preview = resolveAssetPath(current.image);
+      if (!preview) throw new Error('The custom preview path is invalid.');
+      previewForRollback = preview;
+      previewBefore = fs.existsSync(preview) ? fs.readFileSync(preview) : null;
+      previewChanged = true;
+      if (fs.existsSync(preview)) fs.rmSync(preview, { force: true });
       delete registry.assets[registryKey];
     }
+    registryChanged = true;
     writeCustomIfsRegistry(registry);
 
     const params = await DB.FindOne<any>(refid, { collection: 'params', version: 'v29' }) || {
@@ -720,6 +784,7 @@ export const restorePopnCustomIfs = async (data: any, send?: WebUISend) => {
     params.params = params.params || {};
     params.params[definition.profileField] = 0;
     await DB.Upsert(refid, { collection: 'params', version: 'v29' }, params);
+    committed = true;
 
     appendAssetUpdateLog(`CUSTOM IFS: restored original ${path.basename(installedArchive)}.`);
     send?.json({
@@ -727,19 +792,36 @@ export const restorePopnCustomIfs = async (data: any, send?: WebUISend) => {
       message: `${definition.label} was restored to the original archive. Restart the game before using it.`,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    let message = error instanceof Error ? error.message : String(error);
+    if (!committed) {
+      const rollbackErrors: string[] = [];
+      if (archiveChanged && archiveRollback && installedArchiveForRollback) {
+        try { installFileAtomically(archiveRollback, installedArchiveForRollback); } catch (rollbackError) { rollbackErrors.push(String(rollbackError)); }
+      }
+      if (previewChanged && previewForRollback) {
+        try {
+          if (previewBefore) writeFileAtomically(previewForRollback, previewBefore);
+          else if (fs.existsSync(previewForRollback)) fs.rmSync(previewForRollback, { force: true });
+        } catch (rollbackError) { rollbackErrors.push(String(rollbackError)); }
+      }
+      if (registryChanged && registryBefore) {
+        try { writeCustomIfsRegistry(registryBefore); } catch (rollbackError) { rollbackErrors.push(String(rollbackError)); }
+      }
+      if (rollbackErrors.length) message += ` Rollback failed: ${rollbackErrors.join('; ')}`;
+    }
     appendAssetUpdateLog(`ERROR custom IFS restore: ${message}`);
     send?.json({ status: 'error', message });
   } finally {
-    customIfsBuildInProgress = false;
+    try {
+      if (workRoot && workRoot.startsWith(CUSTOM_IFS_TEMP_PREFIX) && fs.existsSync(workRoot)) fs.rmSync(workRoot, { recursive: true, force: true });
+    } catch {}
+    finally { customIfsBuildInProgress = false; }
   }
 };
 export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => {
   assetUpdateLogBuffer.length = 0;
   const log = (message: string) => appendAssetUpdateLog(message);
   const gameRoot = String(U.GetConfig('popn_m39_root_dir') || '').trim();
-  // M39 dumps may expose the content root directly or place it under
-  // plain_data. Accept both so the Config value can be the game folder.
   const ifsDirectory = [
     path.join(gameRoot, 'tex', 'system', 'deco', 'deco_sh'),
     path.join(gameRoot, 'plain_data', 'tex', 'system', 'deco', 'deco_sh'),
@@ -756,13 +838,8 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
 
   fs.mkdirSync(outputRoot, { recursive: true });
 
-  // Rebuild the official web thumbnail cache first. The selector can then use
-  // these compact, accurate images even when the original IFS preview differs
-  // from the site artwork or has no browser-facing thumbnail at all.
   await downloadOfficialBoxThumbnails(assetRoot, log);
 
-  // Cache the small status-page icons locally as well. The profile page must
-  // not depend on a live e-amusement connection just to render its settings.
   const officialIconRoot = path.join(assetRoot, 'official_playdata');
   fs.mkdirSync(officialIconRoot, { recursive: true });
   const officialBase = 'https://eacache.s.konaminet.jp/game/popn/popn29/images/p/playdata/';
@@ -797,8 +874,6 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
   }
   log(`Official player-data icons: ${downloadedIcons}/${officialIcons.length} cached locally.`);
 
-  // These small IFS files are the game's ID-indexed previews. Unlike the
-  // deco_shNNNN bundles, one image here corresponds to one selectable item.
   const extractIndexedPreview = async (sourceName: string, outputName: string, prefix: string, label: string) => {
     const source = path.join(path.dirname(path.dirname(ifsDirectory)), `${sourceName}.ifs`);
     const output = path.join(assetRoot, outputName);
@@ -816,8 +891,6 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
   };
   const sealPreviews = await extractIndexedPreview('deco_sh_s', 'deco_seal_preview', 'deco_sh_s', 'SEAL');
   const seatPreviews = await extractIndexedPreview('deco_se_s', 'deco_seat_preview', 'deco_se_s', 'SEAT');
-  // The selector retains its historical asset path but now contains the
-  // ID-indexed previews rather than the incorrect deco_sh bundle images.
   if (sealPreviews.length) fs.writeFileSync(path.join(outputRoot, 'catalog.json'), JSON.stringify(sealPreviews, null, 2));
 
   const touchDirectory = path.join(path.dirname(ifsDirectory), 'touch_th');
@@ -880,22 +953,15 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
   const stages = await extractPlayAssets('stage_bk', /^stage_bk(\d{4})\.ifs$/i, 'stage_back', 'STAGE');
   const highlights = await extractPlayAssets('hi_light', /^hi_light(\d{4})\.ifs$/i, 'highlight', 'HIGHLIGHT');
 
-  // Catalog dumping deliberately accepts the same complete XML DB files used
-  // by popnhax_tools. A partial custom_musicdb is also useful: it simply
-  // updates the IDs it contains without inventing names for the rest.
   const catalogRoot = path.join(assetRoot, 'catalog');
   fs.mkdirSync(catalogRoot, { recursive: true });
   const musicFiles = findCatalogXml(gameRoot, ['musicdb', 'custom_musicdb']);
   const charaFiles = findCatalogXml(gameRoot, ['charadb', 'custom_charadb']);
   const dllMusicCatalog = extractM39MusicCatalog(gameRoot);
   const xmlMusicCatalog = parseMusicCatalog(musicFiles);
-  // XML is an explicit user override (useful for Omnimix additions); the DLL
-  // remains the complete base catalog and needs no external database file.
   const musicCatalog = [...new Map([...dllMusicCatalog, ...xmlMusicCatalog].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id);
   const xmlCharacterCatalog = parseCharacterCatalog(charaFiles);
   const dllCharacterCatalog = extractM39CharacterCatalog(gameRoot);
-  // The x64 DLL is the complete stock database; XML is an explicit Omnimix
-  // override and may add or replace entries without changing base IDs.
   const characterCatalog = [...new Map([...dllCharacterCatalog, ...xmlCharacterCatalog].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id);
   fs.writeFileSync(path.join(catalogRoot, 'music.json'), JSON.stringify(musicCatalog, null, 2));
 
@@ -938,9 +1004,6 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
       extractIfsTextures(source, temporary);
       const images = listPngFiles(temporary).filter((image) => !path.basename(image).startsWith('_canvas_'));
       if (images.length) {
-        // The first texture is the game-provided character art. Copy it to a
-        // stable ID filename so the WebUI can reference it without knowing
-        // the archive's internal layout.
         const output = path.join(characterOutput, `${character.id}.png`);
         fs.copyFileSync(images.sort((a, b) => fs.statSync(b).size - fs.statSync(a).size)[0], output);
         character.image = `catalog/character/${character.id}.png`;

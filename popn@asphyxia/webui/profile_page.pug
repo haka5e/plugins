@@ -3,6 +3,7 @@
   rivals: DB.FindOne(refid, { collection: 'rivals' })
   params: DB.FindOne(refid, { collection: 'params', version: 'v29' })
   m39Scores: DB.FindOne(refid, { collection: 'scores', version: 'v29' })
+  m38Scores: DB.FindOne(refid, { collection: 'scores', version: 'v28' })
 
 div
   div.notification.is-success.is-hidden#import-success
@@ -26,8 +27,12 @@ div
             span.icon
               i.mdi.mdi-check
             span() Submit
+  - const highCheersOnlyClass = params ? null : 'is-hidden'
   - const playParams = (params && params.params) || {}
-  - const scoreEntries = Object.entries((m39Scores && m39Scores.scores) || {})
+  - const sourceScores = playParams.m39_converted_from === 'v28' ? ((m38Scores && m38Scores.scores) || {}) : {}
+  - const targetScores = (m39Scores && m39Scores.scores) || {}
+  - const mergedScores = [...Object.entries(sourceScores), ...Object.entries(targetScores)].reduce((all, [key, score]) => { const current = all[key]; if (!current) { all[key] = score; return all; } const best = Number(score.score) >= Number(current.score) ? score : current; all[key] = { ...best, score: Math.max(Number(current.score) || 0, Number(score.score) || 0), cnt: (Number(current.cnt) || 0) + (Number(score.cnt) || 0), clear_type: Math.max(Number(current.clear_type) || 0, Number(score.clear_type) || 0) }; return all; }, {})
+  - const scoreEntries = Object.entries(mergedScores)
   - const sheetNames = ['Light', 'Normal', 'Hyper', 'EX']
   - const recentMusic = Array.isArray(playParams.latest_music) ? playParams.latest_music.filter((id) => Number(id) >= 0).slice(0, 5) : []
   - const favoriteMusic = Array.isArray(playParams.nice) ? playParams.nice.filter((id) => Number(id) >= 0).slice(0, 10) : []
@@ -64,7 +69,7 @@ div
     .popn-mode-table { width:100%; margin:.3rem 0 .8rem; border-collapse:collapse; color:#08205c; font-size:.88rem; font-weight:800; } .popn-mode-table td { padding:.3rem .45rem; } .popn-mode-table td:first-child { width:155px; white-space:nowrap; } .popn-mode-table tr:nth-child(1) { background:#d9ffb5; } .popn-mode-table tr:nth-child(2) { background:#ffd69b; } .popn-mode-table tr:nth-child(3) { background:#efc5fa; } .popn-mode-table tr:nth-child(4) { background:#efd3fa; } .popn-setting-grid { display:grid; grid-template-columns:repeat(4, 1fr); gap:.55rem; margin-top:.75rem; } .popn-setting-grid div { min-height:76px; padding:.6rem .35rem; border:3px solid #8dc6da; border-radius:9px; background:linear-gradient(135deg,#fffef1,#eaf8ff); color:#173a7a; text-align:center; } .popn-setting-label { display:block; font-size:.76rem; font-weight:900; letter-spacing:.05em; } .popn-setting-value { display:block; margin-top:.35rem; font-size:1.35rem; font-weight:900; line-height:1; } .popn-setting-icon { display:block; width:auto; height:29px; max-width:55px; margin:.35rem auto 0; object-fit:contain; } .popn-popclass { display:flex; flex-direction:column; align-items:flex-start; gap:.2rem; } .popn-popclass img { width:76px; height:76px; object-fit:contain; } .popn-popclass span { min-width:76px; text-align:center; font-weight:800; }
     .popn-song-table { width: 100%; border-collapse: collapse; font-size: .9rem; } .popn-song-table th { padding: .45rem; border-bottom: 2px solid #41416b; background: #d9d9df; } .popn-song-table td { padding: .45rem; border-bottom: 1px solid #555675; text-align: center; } .popn-song-table td:first-child { min-width: 205px; background:#eeeeee; text-align:left; } .popn-song-table th:nth-child(2), .popn-song-table td:nth-child(2) { background:#d9eeff; } .popn-song-table th:nth-child(3), .popn-song-table td:nth-child(3) { background:#def9c4; } .popn-song-table th:nth-child(4), .popn-song-table td:nth-child(4) { background:#fffbc9; } .popn-song-table th:nth-child(5), .popn-song-table td:nth-child(5) { background:#f8d5fc; } .popn-song-title { display:block; color:#9a3864; font-weight:bold; } .popn-song-id { display:block; color:#62667d; font-size:.78rem; } .popn-score-record { display:flex; flex-direction:column; align-items:center; gap:.08rem; line-height:1; } .popn-score-art { display:flex; justify-content:center; align-items:center; height:22px; gap:2px; } .popn-score-art img { max-width:26px; max-height:21px; object-fit:contain; } .popn-score-number { font-size:.78rem; }
     @media (max-width: 680px) { .popn-status { grid-template-columns: 1fr; padding: .8rem; } .popn-character-placeholder { min-height: 120px; } .popn-status-list div { grid-template-columns: 125px 1fr; } .popn-setting-grid { grid-template-columns: repeat(2,1fr); } .popn-song-table { font-size:.75rem; } .popn-song-table td:first-child { min-width:120px; } }
-  .popn-playdata
+  .popn-playdata(class=highCheersOnlyClass)
     .popn-playdata-section
       h2.popn-playdata-title() Status
       .popn-status
@@ -200,7 +205,7 @@ div
     .popn-touch-theme { display: block; border: 2px solid #dbdbdb; border-radius: 8px; padding: .35rem; cursor: pointer; }
     .popn-touch-theme:has(input:checked) { border-color: #3273dc; box-shadow: 0 0 0 2px rgba(50,115,220,.18); }
     .popn-touch-theme img { width: 100%; height: 92px; object-fit: contain; display: block; }
-  .card
+  .card(class=highCheersOnlyClass)
     .card-header
       p.card-header-title
         span.icon
@@ -253,7 +258,7 @@ div
               seat.addEventListener('change', updateSeatThumbnail); updateSeatThumbnail();
             });
         })();
-  .card
+  .card(class=highCheersOnlyClass)
     .card-header
       p.card-header-title
         span.icon
@@ -274,7 +279,10 @@ div
           const container = document.getElementById('popn-touch-themes');
           Promise.all([
             fetch('static/asset/touch_theme/catalog.json').then((response) => response.ok ? response.json() : []),
-            fetch('static/asset/custom/catalog.json').then((response) => response.ok ? response.json() : []),
+            emit('getPnmCustomIfsCatalog', {}).then((response) => {
+              const result = response && response.data !== undefined ? response.data : response;
+              return Array.isArray(result) ? result : [];
+            }).catch(() => []),
           ]).then(([gameItems, customItems]) => {
               const official = !{JSON.stringify(officialBoxAssets)}.touch_th || [];
               const custom = customItems.filter((entry) => entry.kind === 'touch_th');
@@ -293,7 +301,7 @@ div
               }
             });
         })();
-  .card
+  .card(class=highCheersOnlyClass)
     .card-header
       p.card-header-title
         span.icon
@@ -331,11 +339,15 @@ div
             span() Save play customization
       script.
         (() => {
+          const customCatalog = emit('getPnmCustomIfsCatalog', {}).then((response) => {
+            const result = response && response.data !== undefined ? response.data : response;
+            return Array.isArray(result) ? result : [];
+          }).catch(() => []);
           const bindPreview = async (selectId, imageId, catalogUrl, officialKey, currentId, customKind) => {
             const select = document.getElementById(selectId); const image = document.getElementById(imageId);
             const [gameItems, customItems] = await Promise.all([
               fetch(catalogUrl).then((response) => response.ok ? response.json() : []),
-              fetch('static/asset/custom/catalog.json').then((response) => response.ok ? response.json() : []),
+              customCatalog,
             ]);
             const officialItems = !{JSON.stringify(officialBoxAssets)}[officialKey] || [];
             const custom = customKind ? customItems.filter((entry) => entry.kind === customKind) : [];
@@ -350,7 +362,7 @@ div
           bindPreview('popn-stage-back', 'popn-stage-back-preview', 'static/asset/stage_back/catalog.json', 'stage_bk', #{decor.stage_bk || 0});
           bindPreview('popn-highlight', 'popn-highlight-preview', 'static/asset/highlight/catalog.json', 'hi_light', #{decor.highlight || 0});
         })();
-  .card
+  .card(class=highCheersOnlyClass)
     .card-header
       p.card-header-title
         span.icon
@@ -417,7 +429,7 @@ div
           const build = document.getElementById('popn-custom-build');
           const restore = document.getElementById('popn-custom-restore');
           const status = document.getElementById('popn-custom-status');
-          const image = new Image();
+          let image = new Image();
           let imageUrl = '';
           let baseScale = 1;
           let zoomScale = 1;
@@ -471,6 +483,36 @@ div
             offsetY = canvas.height / 2 - sourceCenterY * newScale;
             draw();
           };
+          const resetSource = () => {
+            if (imageUrl) URL.revokeObjectURL(imageUrl);
+            imageUrl = '';
+            image.onload = null; image.onerror = null;
+            image = new Image();
+            file.value = ''; fileName.textContent = 'No image selected';
+            baseScale = 1; zoomScale = 1; offsetX = 0; offsetY = 0; pointer = null;
+            zoom.value = '100'; zoom.disabled = true; build.disabled = true;
+            canvas.classList.remove('is-dragging');
+            status.className = 'popn-custom-status'; status.textContent = '';
+            resizeCanvas(); draw();
+          };
+          const loadExistingPreview = async () => {
+            const selectedKind = kind.value;
+            const selectedImage = image;
+            try {
+              const response = await emit('getPnmCustomIfsCatalog', {});
+              const result = response && response.data !== undefined ? response.data : response;
+              const items = Array.isArray(result) ? result : [];
+              const existing = items.find((entry) => entry.kind === selectedKind);
+              if (!existing || selectedKind !== kind.value || selectedImage !== image || (file.files && file.files.length)) return;
+              selectedImage.onload = () => {
+                if (selectedKind !== kind.value || selectedImage !== image) return;
+                zoom.disabled = false; build.disabled = false; fileName.textContent = 'Existing custom preview';
+                status.className = 'popn-custom-status has-text-info'; status.textContent = 'Existing custom crop loaded.'; resetCrop();
+              };
+              selectedImage.onerror = () => { if (selectedImage === image) draw(); };
+              selectedImage.src = `static/asset/${existing.image}?v=${Date.now()}`;
+            } catch (_) {}
+          };
 
           file.addEventListener('change', () => {
             const selected = file.files && file.files[0];
@@ -478,12 +520,14 @@ div
             if (!/^image\/(png|jpeg|webp)$/.test(selected.type)) { status.className = 'popn-custom-status has-text-danger'; status.textContent = 'Choose a PNG, JPEG, or WebP image.'; return; }
             if (selected.size > 30 * 1024 * 1024) { status.className = 'popn-custom-status has-text-danger'; status.textContent = 'The source image must be 30 MB or smaller.'; return; }
             if (imageUrl) URL.revokeObjectURL(imageUrl);
+            image.onload = null; image.onerror = null; image = new Image();
             imageUrl = URL.createObjectURL(selected); fileName.textContent = selected.name;
+            zoom.disabled = true; build.disabled = true;
             image.onload = () => { zoom.disabled = false; build.disabled = false; status.textContent = ''; resetCrop(); };
-            image.onerror = () => { status.className = 'popn-custom-status has-text-danger'; status.textContent = 'The browser could not decode this image.'; };
+            image.onerror = () => { zoom.disabled = true; build.disabled = true; status.className = 'popn-custom-status has-text-danger'; status.textContent = 'The browser could not decode this image.'; };
             image.src = imageUrl;
           });
-          kind.addEventListener('change', resetCrop);
+          kind.addEventListener('change', () => { resetSource(); loadExistingPreview(); });
           zoom.addEventListener('input', () => setZoom(Number(zoom.value) / 100));
           canvas.addEventListener('pointerdown', (event) => {
             if (!image.naturalWidth) return;
@@ -515,8 +559,7 @@ div
             const output = document.createElement('canvas'); output.width = target.width; output.height = target.height;
             const outputContext = output.getContext('2d'); const scale = baseScale * zoomScale;
             outputContext.drawImage(image, offsetX * target.width / canvas.width, offsetY * target.height / canvas.height, image.naturalWidth * scale * target.width / canvas.width, image.naturalHeight * scale * target.height / canvas.height);
-            let encoded = output.toDataURL('image/webp', .92);
-            if (!encoded.startsWith('data:image/webp')) encoded = output.toDataURL('image/png');
+            const encoded = output.toDataURL('image/png');
             build.disabled = true; status.className = 'popn-custom-status has-text-info'; status.textContent = `Building ${target.label} IFS...`;
             try {
               const response = await emit('buildPnmCustomIfs', { refid: '#{refid}', kind: kind.value, image: encoded });
@@ -525,7 +568,7 @@ div
               status.className = 'popn-custom-status has-text-success'; status.textContent = result.message;
             } catch (error) {
               status.className = 'popn-custom-status has-text-danger'; status.textContent = `Build failed: ${error.message || error}`;
-            } finally { build.disabled = false; }
+            } finally { build.disabled = !image.naturalWidth; }
           });
           restore.addEventListener('click', async () => {
             const target = definition();
@@ -541,15 +584,7 @@ div
               status.className = 'popn-custom-status has-text-danger'; status.textContent = `Restore failed: ${error.message || error}`;
             } finally { build.disabled = !image.naturalWidth; restore.disabled = false; }
           });
-          resizeCanvas(); draw();
-          // Reload the current preview so it can be rebuilt without reuploading.
-          fetch('static/asset/custom/catalog.json').then((response) => response.ok ? response.json() : [])
-            .then((items) => {
-              const existing = items.find((entry) => entry.kind === kind.value);
-              if (!existing || image.naturalWidth || (file.files && file.files.length)) return;
-              image.onload = () => { zoom.disabled = false; build.disabled = false; fileName.textContent = 'Existing custom preview'; status.className = 'popn-custom-status has-text-info'; status.textContent = 'Existing custom crop loaded.'; resetCrop(); };
-              image.src = `static/asset/${existing.image}?v=${Date.now()}`;
-            }).catch(() => { /* No previous custom preview. */ });
+          resetSource(); loadExistingPreview();
         })();
   .card
     .card-header
@@ -589,8 +624,6 @@ div
         label There is a limit of 4 rivals maximum (only the 2 firsts will be used for Sunny Park and lower).
       div
         label The score sharing option also affect scores get from rivals.
-  // The catalog is generated by the Overview refresh action. Keep IDs visible
-  // when it is not available rather than showing a wrong title or character.
   script.
     (() => {
       const getCatalog = (name) => fetch(`static/asset/catalog/${name}.json`).then((response) => response.ok ? response.json() : []);
@@ -613,8 +646,6 @@ div
         if (!character) return;
         const detail = document.getElementById('popn-character-detail'); const icon = document.getElementById('popn-character-icon');
         detail.textContent = character.name;
-        // Keep a visible broken-image marker when this dump's icon.ifs has no
-        // matching source icon; do not substitute the full-body character art.
         icon.src = character.iconImage ? `static/asset/${character.iconImage}` : `static/asset/catalog/character/icon-missing-${character.id}.png`;
         icon.hidden = false;
         if (character.image) {

@@ -33,19 +33,14 @@ const logout = async (_req: EamuseInfo, _data: any, send: EamuseSend): Promise<a
     return send.success();
 };
 
-// The lower two digits are the navigation tutorial state. Jam&Fizz keeps
-// asking the same question while a declined tutorial moves through 0, 1 and
-// 2; 8 is the terminal "do not ask again" state. Preserve states 3-5 so a
-// player who accepted the tutorial can still finish it normally.
+// Tutorial states 0-2 repeat the prompt; 8 is the completed decline state.
 const normalizeV28Tutorial = (tutorial: number): number => {
     if (!Number.isFinite(tutorial) || tutorial < 0) return tutorial;
     const state = tutorial % 100;
     return state <= 2 ? Math.floor(tutorial / 100) * 100 + 8 : tutorial;
 };
 
-// e-amusement's daily boundaries for these Japanese releases use JST.
-// Korea shares the same UTC+9 offset, so this also matches the local cabinet
-// day without depending on the host process timezone.
+// Daily counters use JST regardless of the host timezone.
 const getGameDay = (): string => new Date(Date.now() + 9 * 60 * 60 * 1000)
     .toISOString().slice(0, 10);
 
@@ -143,16 +138,13 @@ const newPlayer = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<
     const name = $(data).str('name');
     const version = getVersion(req);
 
-    // A profile marker is necessary because the shared name/profile document
-    // is not versioned. Without it, a newly-created v29 account which also has
-    // older data would be offered conversion again on its next login.
     if (version == 'v29') {
         const params = await utils.readParams(refid, version);
         params.params.m39_profile_initialized = true;
         await utils.writeParams(refid, version, params);
     }
 
-    send.object(await getProfile(refid, version, name));
+    send.object(await getProfile(refid, version, name, isOmniRequest(req)));
 };
 
 /**
@@ -161,7 +153,7 @@ const newPlayer = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<
  * profile (`result = 2`). The game sends player.conversion only after the user
  * accepts this preview.
  */
-const getConversionPreview = async (refid: string, sourceVersion: string) => {
+const getConversionPreview = async (refid: string, sourceVersion: string, omni: boolean) => {
     const profile = await utils.readProfile(refid);
     const params = await utils.readParams(refid, sourceVersion);
     return {
@@ -169,14 +161,11 @@ const getConversionPreview = async (refid: string, sourceVersion: string) => {
         chara: K.ITEM('s16', Number(params.params.chara ?? -1)),
         con_type: K.ITEM('s8', 0),
         result: K.ITEM('s8', 1),
-        music: await getScores(refid, sourceVersion, false, true),
+        music: await getScores(refid, sourceVersion, false, true, omni),
     };
 };
 
-// These fields have the same meaning on both sides of the Jam&Fizz -> High
-// Cheers boundary. Menu cursor/category fields are intentionally excluded:
-// category tables changed in v29 and restoring the old indexes makes the song
-// and character selectors open in unrelated folders.
+// Version-specific menu positions are intentionally excluded.
 const V29_CONVERSION_FIELDS = [
     'tutorial', 'read_news', 'nice', 'favorite_chara', 'use_navi',
     'power_point', 'player_point', 'power_point_list',
@@ -186,9 +175,6 @@ const V29_CONVERSION_FIELDS = [
 ];
 
 const normalizeConvertedV29Params = (params: any, sourceParams?: any) => {
-    // Keep the selected character itself, but reset version-specific menu
-    // positions and the last selected chart. High Cheers supplies its own safe
-    // defaults for new-only presentation/customization fields.
     params.mode = 0;
     params.music = 0;
     params.sheet = 0;
@@ -217,7 +203,7 @@ const conversion = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
     const version = getVersion(req);
     const name = $(data).str('name');
     if (version != 'v29') {
-        return send.object(await getProfile(refid, version, name));
+        return send.object(await getProfile(refid, version, name, isOmniRequest(req)));
     }
 
     const sourceVersion = 'v28';
@@ -227,9 +213,6 @@ const conversion = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
 
     const sourceParams = await utils.readParams(refid, sourceVersion);
     const targetParams = await utils.readParams(refid, version);
-    // Carry only fields whose semantics are stable across the version change.
-    // In particular, v28's category/chara_category and judge values are not
-    // valid v29 defaults even though their XML field names are unchanged.
     for (const field of V29_CONVERSION_FIELDS) {
         if (sourceParams.params[field] !== undefined) {
             targetParams.params[field] = _.cloneDeep(sourceParams.params[field]);
@@ -248,27 +231,26 @@ const conversion = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
         .reduce((total: number, score: any) => total + (Number(score.cnt) || 0), 0);
     targetParams.params.m39_profile_initialized = true;
     targetParams.params.m39_converted_from = sourceVersion;
-    await utils.writeParams(refid, version, targetParams);
 
     const sourceAchievements = <AchievementsUsaneko>await utils.readAchievements(
-        refid, sourceVersion, { ...defaultAchievements, version: sourceVersion }
+        refid, sourceVersion, createDefaultAchievements(sourceVersion)
     );
     const targetAchievements = <AchievementsUsaneko>await utils.readAchievements(
-        refid, version, { ...defaultAchievements, version }
+        refid, version, createDefaultAchievements(version)
     );
     targetAchievements.items = _.cloneDeep(sourceAchievements.items || {});
     targetAchievements.charas = _.cloneDeep(sourceAchievements.charas || {});
     targetAchievements.stamps = _.cloneDeep(sourceAchievements.stamps || {});
 
-    // The conversion request may contain unlock items assembled by the game.
     for (const item of getNodesAsArray(data, 'item')) {
         const type = $(item).number('type');
         const id = $(item).number('id');
         targetAchievements.items[`${type}:${id}`] = $(item).number('param');
     }
     await utils.writeAchievements(refid, version, targetAchievements);
+    await utils.writeParams(refid, version, targetParams);
 
-    send.object(await getProfile(refid, version, name));
+    send.object(await getProfile(refid, version, name, isOmniRequest(req)));
 };
 
 /**
@@ -279,13 +261,15 @@ const read = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> 
     if (!refid) return send.deny();
 
     const version = getVersion(req);
-    if (version == 'v29' &&
-        !await utils.hasVersionData(refid, version) &&
-        await utils.hasVersionData(refid, 'v28')) {
-        return send.object(await getConversionPreview(refid, 'v28'));
+    if (version == 'v29') {
+        const targetParams = await utils.readParams(refid, version);
+        if (targetParams.params.m39_profile_initialized !== true &&
+            await utils.hasVersionData(refid, 'v28')) {
+            return send.object(await getConversionPreview(refid, 'v28', isOmniRequest(req)));
+        }
     }
 
-    send.object(await getProfile(refid, version));
+    send.object(await getProfile(refid, version, undefined, isOmniRequest(req)));
 };
 
 /**
@@ -312,7 +296,7 @@ const buy = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> =
         params.params.player_point = lumina - price;
         await utils.writeParams(refid, version, params);
 
-        const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, { ...defaultAchievements, version });
+        const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, createDefaultAchievements(version));
         achievements.items[`${type}:${id}`] = param;
         await utils.writeAchievements(refid, version, achievements);
     }
@@ -327,10 +311,8 @@ const readScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<
     const version = getVersion(req);
     if (!refid) return send.deny();
 
-    // M39 uses this follow-up request for the current-version chart record
-    // shown as VER BEST. player.read below deliberately retains the shared
-    // all-version record used for BEST.
-    send.object({ music: await getScores(refid, version, false, version == 'v29') });
+    // VER BEST is current-version only.
+    send.object({ music: await getScores(refid, version, false, version == 'v29', isOmniRequest(req)) });
 };
 
 /**
@@ -346,8 +328,15 @@ const readOption = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
     const sheet = $(data).number('sheet_num');
     const scores = await utils.readScores(refid, version, true);
     const params = await utils.readParams(refid, version);
-    const options = scores.scores[`${music}:${sheet}`]?.options || params.params;
-    const value = (name: string, fallback: number) => options[name] ?? fallback;
+    const key = `${music}:${sheet}`;
+    let options: { [name: string]: number } = {};
+    if (version == 'v29' && params.params.m39_converted_from == 'v28') {
+        const sourceScores = await utils.readScores(refid, 'v28', true);
+        Object.assign(options, sourceScores.scores[key]?.options || {});
+    }
+    Object.assign(options, scores.scores[key]?.options || {});
+    const value = (name: string, fallback: number) =>
+        options[name] ?? params.params[name] ?? fallback;
 
     const option = {
         hispeed: K.ITEM('s16', value('hispeed', 10)),
@@ -373,8 +362,7 @@ const readOption = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
         judge: K.ITEM('u8', value('judge', version == 'v29' ? 1 : 0)),
     };
 
-    // player24 (Jam&Fizz) imports a named option structure, while the newer
-    // player protocol used by High Cheers imports these fields directly.
+    // Jam&Fizz nests these fields under option.
     return send.object(version == 'v28' ? { option } : option);
 };
 
@@ -384,8 +372,19 @@ const readOption = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
  * @param forFriend If true, format the output for friend request.
  * @param ownVersionOnly Do not merge records from prior game versions.
  */
-const getScores = async (refid: string, version: string, forFriend: boolean = false, ownVersionOnly: boolean = false) => {
-    const scoresData = await utils.readScores(refid, version, ownVersionOnly);
+const getScores = async (
+    refid: string,
+    version: string,
+    forFriend: boolean = false,
+    ownVersionOnly: boolean = false,
+    omni: boolean = false,
+    conversionSource?: string,
+) => {
+    let scoresData = await utils.readScores(refid, version, ownVersionOnly);
+    if (conversionSource && !ownVersionOnly && !U.GetConfig("enable_score_sharing")) {
+        const sourceScores = await utils.readScores(refid, conversionSource, true);
+        scoresData = utils.mergeScoreDocuments(version, [sourceScores, scoresData]);
+    }
     const result = [];
 
     for (const key in scoresData.scores) {
@@ -408,7 +407,7 @@ const getScores = async (refid: string, version: string, forFriend: boolean = fa
             1200: 12,
         }[score.clear_type] || 0;
 
-        if (!isOmni && (music > GAME_MAX_MUSIC_ID[version])) {
+        if (!omni && (music > GAME_MAX_MUSIC_ID[version])) {
             continue;
         }
         if ([0, 1, 2, 3].indexOf(sheet) == -1) {
@@ -581,10 +580,7 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
         my_graph: $(data).numbers('my_graph'),
     };
 
-    // The cabinet explicitly controls whether the current chart settings
-    // replace the saved per-chart settings. A result can still be a new best
-    // while is_option_save is false, so keep score details and options
-    // independent.
+    // Score details and saved chart options are independent.
     const savedOptions = isOptionSave ? { options } : {};
 
     const key = `${music}:${sheet}`;
@@ -605,8 +601,6 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
             score: Math.max(score, scoresData.scores[key].score),
             cnt: scoresData.scores[key].cnt + 1,
             clear_type: Math.max(clear_type, scoresData.scores[key].clear_type || 0),
-            // Result details describe the best score. Chart options describe
-            // the latest selection only when the cabinet asks us to save it.
             ...(isNewBest ? detail : {}),
             ...savedOptions,
         };
@@ -614,18 +608,13 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
 
     await utils.writeScores(refid, version, scoresData);
 
-    // `play_date` is a cabinet UTC timestamp (seconds). It is independent of
-    // the database document's update time and backs the WebUI's last-played
-    // field, so record it for every M39 chart result.
+    // play_date is a cabinet UTC timestamp in seconds.
     if (version == 'v29') {
         const params = await utils.readParams(refid, version);
         const playDate = detail.play_date;
         if (Number.isFinite(playDate) && playDate > Number(params.params.m39_last_played_at || 0)) {
             params.params.m39_last_played_at = playDate;
         }
-        // M39 sets this when the player asks the cabinet to retain the
-        // selected options. Save immediately rather than relying only on
-        // player.write.
         if (isOptionSave) Object.assign(params.params, options);
         await utils.writeParams(refid, version, params);
     }
@@ -638,7 +627,7 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
  * @param refid the profile refid
  * @param name if defined, create/update the profile with the given name
  */
-const getProfile = async (refid: string, version: string, name?: string) => {
+const getProfile = async (refid: string, version: string, name?: string, omni: boolean = false) => {
     const profile = await utils.readProfile(refid);
     const rivals = await utils.readRivals(refid);
     const params = await utils.readParams(refid, version);
@@ -650,11 +639,16 @@ const getProfile = async (refid: string, version: string, name?: string) => {
 
     let myBest = Array(10).fill(-1);
     const scores = await utils.readScores(refid, version, true);
-    // BEST and MY BEST are cross-version views in High Cheers. VER BEST is
-    // supplied separately by player.read_score and remains v29-only.
-    const popularityScores = version == 'v29'
+    const conversionSource = version == 'v29' && params.params.m39_converted_from == 'v28'
+        ? 'v28' : undefined;
+    // BEST is shared; VER BEST remains v29-only.
+    let popularityScores = version == 'v29'
         ? await utils.readScores(refid, version, false)
         : scores;
+    if (conversionSource && !U.GetConfig("enable_score_sharing")) {
+        const sourceScores = await utils.readScores(refid, conversionSource, true);
+        popularityScores = utils.mergeScoreDocuments(version, [sourceScores, scores]);
+    }
 
     // Normalize converted profiles until they contain a real v29 chart result.
     if (version == 'v29' &&
@@ -748,9 +742,7 @@ const getProfile = async (refid: string, version: string, name?: string) => {
                 friendship: K.ITEM('s32', 0),
             },
         },
-        // player.read supplies the cross-version BEST record. M39 then asks
-        // player.read_score separately for its High Cheers-only VER BEST.
-        music: await getScores(refid, version),
+        music: await getScores(refid, version, false, false, omni, conversionSource),
         mission: [],
         area: [],
         course_data: [],
@@ -767,13 +759,11 @@ const getProfile = async (refid: string, version: string, name?: string) => {
         player.account.tutorial = K.ITEM('s16', normalizeV28Tutorial(Number(params.params.tutorial)));
     }
 
-    // High Cheers adds an empty event container even on a newly-created
-    // profile. The settings themselves are scalar siblings in `config`.
     if (version == 'v29') {
         player.event_p29 = {};
     }
 
-    const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, { ...defaultAchievements, version });
+    const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, createDefaultAchievements(version));
 
     const profileCharas = achievements.charas || {};
     for (const chara_id in profileCharas) {
@@ -783,7 +773,7 @@ const getProfile = async (refid: string, version: string, name?: string) => {
         });
     }
 
-    let profileStamps = achievements.stamps;
+    let profileStamps = achievements.stamps || {};
     if (Object.entries(profileStamps).length == 0) {
         profileStamps = { "0": 0 };
     }
@@ -1054,7 +1044,7 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
     const version = getVersion(req);
 
     const params = await utils.readParams(refid, version);
-    const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, { ...defaultAchievements, version });
+    const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, createDefaultAchievements(version));
 
     utils.getExtraData(data, params, getExtraData(version, true));
 
@@ -1063,14 +1053,9 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
     }
 
     if (version == 'v29') {
-        // player.write is emitted once when a session ends. Unlike the old
-        // placeholder values, maintain these account counters from the
-        // actual stage list without double-counting write_music calls.
-        const day = new Date().toISOString().slice(0, 10);
+        const day = getGameDay();
         const previousDay = String(params.params.m39_last_play_day || '');
         const stageCount = getNodesAsArray(data, 'stage').length;
-        // These are cabinet sessions, not charts. High Cheers supplies the
-        // selected payment/play mode as start_type on the final player.write.
         const modeField: Record<number, string> = {
             1: 'm39_mode_normal',
             2: 'm39_mode_extra',
@@ -1434,7 +1419,7 @@ const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any
             name: K.ITEM('str', profile.name),
             chara: K.ITEM('s16', params.params.chara || -1),
             is_open: K.ITEM('s8', 1),
-            music: await getScores(rivals.rivals[no], version, true),
+            music: await getScores(rivals.rivals[no], version, true, false, isOmniRequest(req)),
         }
     }
 
@@ -1444,8 +1429,6 @@ const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any
 const getPhase = (version: String): Phase[] => {
     let phase = [];
     switch(version) {
-        // High Cheers currently reuses the established phase table. Its
-        // profile/event data is deliberately kept separate from Jam&Fiz.
         case 'v29':
         case 'v28':
             phase = PHASE['v28'];
@@ -1463,8 +1446,6 @@ const getPhase = (version: String): Phase[] => {
 }
 
 const getExtraData = (version: String, full: boolean = false): ExtraData => {
-    // _.merge mutates its first argument. Use a new object so loading a newer
-    // profile cannot accidentally inherit an older game's event_p28 fields.
     let extraData = _.cloneDeep(EXTRA_DATA_COMMON);
     if (full) {
         extraData = _.merge(extraData, EXTRA_DATA_V29, EXTRA_DATA_V28, EXTRA_DATA_V27, EXTRA_DATA_V26);
@@ -1498,19 +1479,14 @@ const getNodesAsArray = (data: any, nodeName: string): any[] => {
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-let isOmni = false;
+const isOmniRequest = (req: EamuseInfo): boolean =>
+    req.model.indexOf('J:A:X') >= 0 ||
+    req.model.indexOf('J:B:X') >= 0 ||
+    req.model.indexOf('J:C:X') >= 0;
 
 const getVersion = (req: EamuseInfo): string => {
-    if (req.model.indexOf('J:A:X') >= 0 || req.model.indexOf('J:B:X') >= 0 || req.model.indexOf('J:C:X') >= 0) {
-        isOmni = true;
-    }
-
     const date: number = parseInt(req.model.match(/:(\d*)$/)[1]);
-    // Jam&Fizz and High Cheers both use the M39 model code. Distinguish them
-    // by the software date: High Cheers entered service on 2025-12-18.
-    // Treating every M39 build as v29 makes Jam&Fizz receive the v29 account
-    // layout (including a 30-entry latest_music array), which its player24
-    // profile reader rejects.
+    // High Cheers starts at the 2025-12-18 M39 build.
     if (req.model.startsWith('M39:') && date >= 2025121800) {
         return 'v29';
     } else if (date >= 2024092500) {
@@ -1541,13 +1517,13 @@ const GAME_MAX_DECO_ID = {
     v25: 133,
     v26: 133,
     v27: 81,
-    v28: 81, // Need correct value
-    v29: 81 // Need correct value
+    v28: 81,
+    v29: 81
 }
 
-const defaultAchievements: AchievementsUsaneko = {
+const createDefaultAchievements = (version: string): AchievementsUsaneko => ({
     collection: 'achievements',
-    version: null,
+    version: version as AchievementsUsaneko['version'],
     areas: {},
     courses: {},
     fes: {},
@@ -1563,7 +1539,7 @@ const defaultAchievements: AchievementsUsaneko = {
     neko_stamp: [],
     basket_id: 0,
     baskets: []
-}
+});
 
 const PHASE = {
     v24: [

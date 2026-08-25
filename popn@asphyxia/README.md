@@ -1,6 +1,6 @@
 # Pop'n Music
 
-Plugin Version: **v4.3.0**
+Plugin Version: **v4.3.1**
 
 ## Supported Versions
 - pop'n music 19 Tune Street
@@ -18,7 +18,19 @@ Plugin Version: **v4.3.0**
 High Cheers support is tested with Asphyxia CORE **v1.60b**. Older game
 versions require Asphyxia CORE **v1.31** or later.
 
+The Custom IFS Builder needs no Python installation or external tools. It
+keeps the original slot 0001 archive beside the game file as
+`.asphyxia-original`. Restore the original assets before updating the game
+data; the plugin refuses to replace files that no longer match its recorded
+state.
+
 ## Changelog
+
+### 4.3.1
+* Custom IFS: Builds and verifies archives without Python or external tools
+* Custom IFS: Adds rollback, per-game previews, and protection against externally modified files
+* High Cheers: Preserves converted Jam&Fizz scores and per-song options when score sharing is disabled
+* All versions: Prevents shared default state and makes legacy score migration retry-safe
 
 ### 4.3.0
 * WebUI Customization: Add image cropping and custom IFS building for touch panels and lane covers

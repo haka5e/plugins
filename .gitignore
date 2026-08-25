@@ -11,3 +11,7 @@ package.json
 package-lock.json
 typedoc.json
 tsconfig.json
+
+# Runtime-generated Pop'n Music assets
+popn@asphyxia/custom_assets/
+popn@asphyxia/webui/asset/

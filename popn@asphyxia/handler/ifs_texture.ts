@@ -8,6 +8,7 @@ type KNode = {
   type: number;
   attrs: Record<string, string>;
   values: Array<number | string>;
+  valueOffset?: number;
   children: KNode[];
   parent?: KNode;
 };
@@ -72,14 +73,14 @@ const readKBin = (input: Buffer): KNode => {
     const value = format.signed ? input.readBigInt64BE(offset) : input.readBigUInt64BE(offset);
     return Number(value);
   };
-  const readValues = (format: KFormat, count: number, array: boolean): number[] => {
+  const readValues = (format: KFormat, count: number, array: boolean): { values: number[]; offset: number } => {
     const result: number[] = [];
     let offset: number;
     if (array || format.size * count > 2) {
       offset = dataOffset;
       for (let index = 0; index < count; index++) result.push(readNumber(offset + index * format.size, format));
       dataOffset = align4(offset + count * format.size);
-      return result;
+      return { values: result, offset };
     }
     if (format.size === 1) {
       if (byteOffset % 4 === 0) byteOffset = dataOffset;
@@ -93,7 +94,7 @@ const readKBin = (input: Buffer): KNode => {
     for (let index = 0; index < count; index++) result.push(readNumber(offset + index * format.size, format));
     const trailing = Math.max(byteOffset, wordOffset);
     if (dataOffset < trailing) dataOffset = align4(trailing);
-    return result;
+    return { values: result, offset };
   };
   const readString = (): string => {
     const size = input.readInt32BE(dataOffset);
@@ -122,7 +123,9 @@ const readKBin = (input: Buffer): KNode => {
     let isArray = array;
     if (count === -1) { count = input.readUInt32BE(dataOffset); dataOffset += 4; isArray = true; }
     else if (array) { count *= input.readUInt32BE(dataOffset) / (format.size * format.count); dataOffset += 4; }
-    node.values = readValues(format, count, isArray);
+    const decoded = readValues(format, count, isArray);
+    node.values = decoded.values;
+    node.valueOffset = decoded.offset;
   }
   if (root.children.length !== 1) throw new Error('Binary XML has no root node');
   return root.children[0];
@@ -155,6 +158,71 @@ const encodePng = (width: number, height: number, rgba: Buffer): Buffer => {
   for (let y = 0; y < height; y++) rgba.copy(scanlines, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4);
   const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = 6;
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', ihdr), pngChunk('IDAT', zlib.deflateSync(scanlines)), pngChunk('IEND', Buffer.alloc(0))]);
+};
+
+const decodePng = (input: Buffer, expectedWidth: number, expectedHeight: number): { width: number; height: number; rgba: Buffer } => {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (input.length < 33 || !input.subarray(0, 8).equals(signature)) throw new Error('The cropped image is not a valid PNG.');
+  let width = 0;
+  let height = 0;
+  let ended = false;
+  const idat: Buffer[] = [];
+  for (let offset = 8; offset + 12 <= input.length;) {
+    const size = input.readUInt32BE(offset);
+    const type = input.toString('ascii', offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + size;
+    if (dataEnd + 4 > input.length) throw new Error('The cropped PNG is truncated.');
+    const chunkData = input.subarray(dataStart, dataEnd);
+    const expectedCrc = input.readUInt32BE(dataEnd);
+    if (crc32(Buffer.concat([Buffer.from(type, 'ascii'), chunkData])) !== expectedCrc) throw new Error('The cropped PNG checksum is invalid.');
+    if (type === 'IHDR') {
+      if (size !== 13 || width !== 0 || height !== 0) throw new Error('The cropped PNG header is invalid.');
+      width = chunkData.readUInt32BE(0);
+      height = chunkData.readUInt32BE(4);
+      if (width !== expectedWidth || height !== expectedHeight) throw new Error('The cropped image has an invalid pixel size.');
+      if (chunkData[8] !== 8 || chunkData[9] !== 6 || chunkData[10] !== 0 || chunkData[11] !== 0 || chunkData[12] !== 0) {
+        throw new Error('The cropped PNG must use 8-bit RGBA pixels without interlacing.');
+      }
+    } else if (type === 'IDAT') {
+      if (width === 0 || height === 0) throw new Error('The cropped PNG chunk order is invalid.');
+      idat.push(Buffer.from(chunkData));
+    } else if (type === 'IEND') {
+      if (size !== 0 || dataEnd + 4 !== input.length) throw new Error('The cropped PNG ending is invalid.');
+      ended = true;
+    }
+    offset = dataEnd + 4;
+    if (type === 'IEND') break;
+  }
+  if (!ended || width <= 0 || height <= 0 || idat.length === 0) throw new Error('The cropped PNG has no image data.');
+  const stride = width * 4;
+  const expectedSize = height * (stride + 1);
+  const filtered = zlib.inflateSync(Buffer.concat(idat), { maxOutputLength: expectedSize } as any);
+  if (filtered.length !== expectedSize) throw new Error('The cropped PNG pixel data is invalid.');
+  const rgba = Buffer.alloc(width * height * 4);
+  const paeth = (a: number, b: number, c: number): number => {
+    const estimate = a + b - c;
+    const da = Math.abs(estimate - a), db = Math.abs(estimate - b), dc = Math.abs(estimate - c);
+    return da <= db && da <= dc ? a : db <= dc ? b : c;
+  };
+  for (let y = 0; y < height; y++) {
+    const filter = filtered[y * (stride + 1)];
+    const source = y * (stride + 1) + 1;
+    const target = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const value = filtered[source + x];
+      const left = x >= 4 ? rgba[target + x - 4] : 0;
+      const above = y > 0 ? rgba[target + x - stride] : 0;
+      const upperLeft = y > 0 && x >= 4 ? rgba[target + x - stride - 4] : 0;
+      if (filter === 0) rgba[target + x] = value;
+      else if (filter === 1) rgba[target + x] = (value + left) & 0xff;
+      else if (filter === 2) rgba[target + x] = (value + above) & 0xff;
+      else if (filter === 3) rgba[target + x] = (value + Math.floor((left + above) / 2)) & 0xff;
+      else if (filter === 4) rgba[target + x] = (value + paeth(left, above, upperLeft)) & 0xff;
+      else throw new Error(`Unsupported PNG row filter ${filter}.`);
+    }
+  }
+  return { width, height, rgba };
 };
 
 const decompressAvslz = (input: Buffer): Buffer => {
@@ -236,13 +304,187 @@ const decodePixels = (format: string, data: Buffer, width: number, height: numbe
 const findChild = (node: KNode, name: string): KNode | undefined => node.children.find((child) => fixedName(child.name) === name);
 const walk = function* (node: KNode): IterableIterator<KNode> { yield node; for (const child of node.children) yield* walk(child); };
 
-/** Extracts the texture images in an IFS without Python or external tools. */
+const validateIfsIntegrity = (input: Buffer, manifestData: Buffer, manifest: KNode, manifestEnd: number): KNode[] => {
+  const manifestHash = crypto.createHash('md5').update(manifestData).digest();
+  if (!input.subarray(20, 36).equals(manifestHash)) throw new Error('IFS manifest checksum is invalid.');
+  const info = findChild(manifest, '_info_');
+  const dataSize = info && findChild(info, 'size');
+  const dataHash = info && findChild(info, 'md5');
+  if (!dataSize || !dataHash || dataHash.values.length !== 16) throw new Error('IFS integrity fields were not found.');
+  const data = input.subarray(manifestEnd);
+  if (Number(dataSize.values[0]) !== data.length) throw new Error('IFS data size is invalid.');
+  const expectedDataHash = Buffer.from(dataHash.values.map(Number));
+  if (!crypto.createHash('md5').update(data).digest().equals(expectedDataHash)) throw new Error('IFS data checksum is invalid.');
+  const fileNodes = [...walk(manifest)].filter((node) => node.values.length === 3 && node.valueOffset !== undefined);
+  for (const node of fileNodes) {
+    const offset = Number(node.values[0]);
+    const size = Number(node.values[1]);
+    if (!Number.isInteger(offset) || !Number.isInteger(size) || offset < 0 || size < 0 || offset + size > data.length) {
+      throw new Error(`IFS entry ${fixedName(node.name)} has invalid bounds.`);
+    }
+  }
+  return fileNodes;
+};
+
+const align16 = (value: number): number => (value + 15) & ~15;
+const writeNodeNumber = (buffer: Buffer, node: KNode, index: number, value: number): void => {
+  const format = K_FORMATS[node.type];
+  if (!format || node.valueOffset === undefined || format.float) throw new Error(`Unsupported IFS manifest value ${node.name}`);
+  const offset = node.valueOffset + index * format.size;
+  if (format.size === 1) format.signed ? buffer.writeInt8(value, offset) : buffer.writeUInt8(value, offset);
+  else if (format.size === 2) format.signed ? buffer.writeInt16BE(value, offset) : buffer.writeUInt16BE(value, offset);
+  else if (format.size === 4) format.signed ? buffer.writeInt32BE(value, offset) : buffer.writeUInt32BE(value, offset);
+  else throw new Error(`Unsupported IFS manifest number size ${format.size}`);
+  node.values[index] = value;
+};
+
+const compressAvslzLiterals = (input: Buffer): Buffer => {
+  const completeGroups = Math.floor(input.length / 8);
+  const remainder = input.length % 8;
+  const compressed = Buffer.alloc(completeGroups * 9 + (remainder ? remainder + 3 : 3));
+  let source = 0;
+  let target = 0;
+  for (let group = 0; group < completeGroups; group++) {
+    compressed[target++] = 0xff;
+    input.copy(compressed, target, source, source + 8);
+    source += 8;
+    target += 8;
+  }
+  compressed[target++] = remainder ? (1 << remainder) - 1 : 0;
+  if (remainder) {
+    input.copy(compressed, target, source);
+    target += remainder;
+  }
+  compressed.writeUInt16BE(0, target);
+  return compressed;
+};
+
+const encodeArgb8888Rev = (rgba: Buffer): Buffer => {
+  const output = Buffer.allocUnsafe(rgba.length);
+  for (let offset = 0; offset < rgba.length; offset += 4) {
+    output[offset] = rgba[offset + 2];
+    output[offset + 1] = rgba[offset + 1];
+    output[offset + 2] = rgba[offset];
+    output[offset + 3] = rgba[offset + 3];
+  }
+  return output;
+};
+
+export const replaceIfsTexture = (
+  source: string,
+  destination: string,
+  imageName: string,
+  width: number,
+  height: number,
+  png: Buffer,
+): Buffer => {
+  const sourcePath = path.resolve(source);
+  const destinationPath = path.resolve(destination);
+  if ((process.platform === 'win32' ? sourcePath.toLowerCase() : sourcePath) === (process.platform === 'win32' ? destinationPath.toLowerCase() : destinationPath)) {
+    throw new Error('Refusing to overwrite the source IFS directly.');
+  }
+  const decoded = decodePng(png, width, height);
+  const rgba = decoded.rgba;
+  const input = fs.readFileSync(source);
+  if (input.length < 36 || input.readUInt32BE(0) !== 0x6cad8f89 || input.readUInt16BE(4) < 2) {
+    throw new Error('Unsupported or invalid IFS file.');
+  }
+  const manifestEnd = input.readUInt32BE(16);
+  if (manifestEnd <= 36 || manifestEnd > input.length) throw new Error('Invalid IFS manifest size.');
+  const manifestData = Buffer.from(input.subarray(36, manifestEnd));
+  const manifest = readKBin(manifestData);
+  const fileNodes = validateIfsIntegrity(input, manifestData, manifest, manifestEnd);
+  const tex = findChild(manifest, 'tex');
+  if (!tex) throw new Error('IFS texture folder was not found.');
+
+  const files = new Map<string, KNode>();
+  for (const node of tex.children) if (node.values.length >= 2) files.set(fixedName(node.name), node);
+  const textureListNode = [...files.entries()].find(([name]) => name.endsWith('.xml'))?.[1];
+  if (!textureListNode) throw new Error('IFS texture list was not found.');
+  const textureListOffset = Number(textureListNode.values[0]);
+  const textureListSize = Number(textureListNode.values[1]);
+  const textureList = readKBin(input.subarray(manifestEnd + textureListOffset, manifestEnd + textureListOffset + textureListSize));
+
+  let format = '';
+  let compress = textureList.attrs.compress || '';
+  let actualWidth = 0;
+  let actualHeight = 0;
+  for (const texture of textureList.children) {
+    const image = texture.children.find((node) => node.name === 'image' && node.attrs.name === imageName);
+    if (!image) continue;
+    const imgrect = findChild(image, 'imgrect')?.values.map(Number);
+    if (!imgrect || imgrect.length < 4) throw new Error('IFS texture dimensions were not found.');
+    format = texture.attrs.format || '';
+    actualWidth = Math.floor((imgrect[1] - imgrect[0]) / 2);
+    actualHeight = Math.floor((imgrect[3] - imgrect[2]) / 2);
+    break;
+  }
+  if (actualWidth !== width || actualHeight !== height) throw new Error(`IFS texture size is ${actualWidth} x ${actualHeight}, not ${width} x ${height}.`);
+  if (format !== 'argb8888rev') throw new Error(`Unsupported writable IFS texture format ${format || 'unknown'}.`);
+
+  const packedName = crypto.createHash('md5').update(Buffer.from(imageName, 'utf8')).digest('hex');
+  const targetNode = files.get(packedName) || files.get(`_${packedName}`);
+  if (!targetNode) throw new Error(`IFS texture ${imageName} was not found.`);
+  const targetOffset = Number(targetNode.values[0]);
+  const targetSize = Number(targetNode.values[1]);
+  const raw = encodeArgb8888Rev(rgba);
+  let packed = raw;
+  if (compress === 'avslz') {
+    const compressed = compressAvslzLiterals(raw);
+    const header = Buffer.alloc(8);
+    header.writeUInt32BE(raw.length, 0);
+    header.writeUInt32BE(compressed.length, 4);
+    packed = Buffer.concat([header, compressed]);
+  } else if (compress) {
+    throw new Error(`Unsupported IFS texture compression ${compress}.`);
+  }
+
+  const originalData = input.subarray(manifestEnd);
+  const nextOffset = fileNodes
+    .map((node) => Number(node.values[0]))
+    .filter((offset) => offset > targetOffset)
+    .sort((a, b) => a - b)[0] ?? align16(targetOffset + targetSize);
+  if (targetOffset < 0 || targetSize < 0 || nextOffset < targetOffset + targetSize || nextOffset > originalData.length) {
+    throw new Error('IFS texture entry has invalid bounds.');
+  }
+  const padding = Buffer.alloc(align16(packed.length) - packed.length);
+  const replacement = Buffer.concat([packed, padding]);
+  const oldSpan = nextOffset - targetOffset;
+  const delta = replacement.length - oldSpan;
+  const data = Buffer.concat([
+    originalData.subarray(0, targetOffset),
+    replacement,
+    originalData.subarray(nextOffset),
+  ]);
+
+  writeNodeNumber(manifestData, targetNode, 1, packed.length);
+  for (const node of fileNodes) {
+    const offset = Number(node.values[0]);
+    if (node !== targetNode && offset >= nextOffset) writeNodeNumber(manifestData, node, 0, offset + delta);
+  }
+  const info = findChild(manifest, '_info_');
+  const dataSize = info && findChild(info, 'size');
+  const dataHash = info && findChild(info, 'md5');
+  if (!dataSize || !dataHash || dataHash.valueOffset === undefined || dataHash.values.length !== 16) {
+    throw new Error('IFS integrity fields were not found.');
+  }
+  writeNodeNumber(manifestData, dataSize, 0, data.length);
+  crypto.createHash('md5').update(data).digest().copy(manifestData, dataHash.valueOffset);
+
+  const header = Buffer.from(input.subarray(0, 36));
+  crypto.createHash('md5').update(manifestData).digest().copy(header, 20);
+  fs.writeFileSync(destination, Buffer.concat([header, manifestData, data]));
+  return encodePng(width, height, rgba);
+};
+
 export const extractIfsTextures = (source: string, outputRoot: string): string[] => {
   const input = fs.readFileSync(source);
-  if (input.length < 36 || input.readUInt32BE(0) !== 0x6cad8f89) throw new Error('Unsupported or invalid IFS file');
+  if (input.length < 36 || input.readUInt32BE(0) !== 0x6cad8f89 || input.readUInt16BE(4) < 2) throw new Error('Unsupported or invalid IFS file');
   const manifestEnd = input.readUInt32BE(16);
   if (manifestEnd <= 36 || manifestEnd > input.length) throw new Error('Invalid IFS manifest size');
-  const manifest = readKBin(input.subarray(36, manifestEnd));
+  const manifestData = input.subarray(36, manifestEnd);
+  const manifest = readKBin(manifestData);
+  validateIfsIntegrity(input, manifestData, manifest, manifestEnd);
   const tex = findChild(manifest, 'tex');
   if (!tex) return [];
   const files = new Map<string, { offset: number; size: number }>();
@@ -263,16 +505,19 @@ export const extractIfsTextures = (source: string, outputRoot: string): string[]
       const entry = files.get(manifestName) || files.get(`_${manifestName}`);
       const imgrect = findChild(image, 'imgrect')?.values.map(Number);
       if (!entry || !imageName || !imgrect || imgrect.length < 4) continue;
+      if (imageName.includes('/') || imageName.includes('\\') || imageName.includes('\0')) throw new Error('IFS texture name contains an invalid path.');
       let data = input.subarray(manifestEnd + entry.offset, manifestEnd + entry.offset + entry.size);
       if (compress === 'avslz') {
         if (data.length < 8) throw new Error(`Invalid AVSLZ texture ${imageName}`);
         const uncompressed = data.readUInt32BE(0), compressed = data.readUInt32BE(4);
+        if (uncompressed > 64 * 1024 * 1024) throw new Error(`AVSLZ texture ${imageName} is too large.`);
         if (data.length === compressed + 8) { data = decompressAvslz(data.subarray(8)); if (data.length !== uncompressed) throw new Error(`AVSLZ size mismatch for ${imageName}`); }
         else data = Buffer.concat([data.subarray(8), data.subarray(0, 8)]);
       }
       const width = Math.floor((imgrect[1] - imgrect[0]) / 2), height = Math.floor((imgrect[3] - imgrect[2]) / 2);
-      if (width <= 0 || height <= 0) continue;
-      const output = path.join(outputDirectory, `${imageName}.png`);
+      if (width <= 0 || height <= 0 || width > 8192 || height > 8192 || width * height > 16 * 1024 * 1024) throw new Error(`IFS texture ${imageName} has invalid dimensions.`);
+      const output = path.resolve(outputDirectory, `${imageName}.png`);
+      if (!output.startsWith(`${path.resolve(outputDirectory)}${path.sep}`)) throw new Error('IFS texture output path is invalid.');
       fs.writeFileSync(output, encodePng(width, height, decodePixels(format, data, width, height)));
       outputs.push(output);
     }
