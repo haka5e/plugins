@@ -1617,7 +1617,7 @@ const EXTRA_DATA_COMMON: ExtraData = {
     tutorial: { type: 's16', path: 'account', default: -1 },
     area_id: { type: 's16', path: 'account', default: 51 },
     read_news: { type: 's16', path: 'account', default: 0 },
-    nice: { type: 's16', path: 'account', default: Array(100).fill(-1), isArray: true },
+    nice: { type: 's16', path: 'account', default: Array(30).fill(-1), isArray: true },
     favorite_chara: { type: 's16', path: 'account', default: Array(20).fill(-1), isArray: true },
     special_area: { type: 's16', path: 'account', default: Array(8).fill(-1), isArray: true },
     chocolate_charalist: { type: 's16', path: 'account', default: Array(5).fill(-1), isArray: true },
@@ -1703,6 +1703,8 @@ const EXTRA_DATA_V28: ExtraData = {
     // in player24.write.
     card_again_count: { type: 's16', path: 'account', default: 0 },
     sp_riddles_id: { type: 's16', path: 'account', default: -1 },
+    // Jam&Fizz expanded this from the 30-entry layout of Usaneko to Unilab.
+    nice: { type: 's16', path: 'account', default: Array(100).fill(-1), isArray: true },
     power_point_list: { type: 's32', path: 'account', default: Array(20).fill(0), isArray: true },
     sc_news_no: { type: 's32', path: 'account', default: -1 },
     guide_se_vol: { type: 'u8', path: 'option', default: 3 },
@@ -1719,6 +1721,7 @@ const EXTRA_DATA_V29: ExtraData = {
     // Jam&Fiz-only event_p28 data.
     sc_news_no: { type: 's32', path: 'account', default: 0 },
     latest_music: { type: 's16', path: 'account', default: Array(30).fill(-1), isArray: true },
+    nice: { type: 's16', path: 'account', default: Array(100).fill(-1), isArray: true },
     // High Cheers expanded this from the 20-entry player24 layout.
     favorite_chara: { type: 's16', path: 'account', default: Array(100).fill(-1), isArray: true },
     popn_class: { type: 's8', path: 'account', default: 1 },
