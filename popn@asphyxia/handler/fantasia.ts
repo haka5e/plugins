@@ -1,5 +1,8 @@
+// Node's Buffer, declared here because the developer mode (--dev) type-checks plugins without the Node typings.
+declare const Buffer: any;
 import { ExtraData } from "../models/common";
 import * as utils from "./utils";
+import * as stats from "./stats";
 
 /**
  * Handler for getting the current state of the game.
@@ -17,14 +20,15 @@ export const getInfo = async (req: EamuseInfo, data: any, send: EamuseSend): Pro
         jubeat_phase: K.ITEM('s32', 1),
         public_phase: K.ITEM('s32', 3),
         kac_phase: K.ITEM('s32', 2),
-        local_matching: K.ITEM('s32', 0),
+        local_matching_enable: K.ITEM('s32', 0),
         n_matching_sec: K.ITEM('s32', 60),
         l_matching_sec: K.ITEM('s32', 60),
         is_check_cpu: K.ITEM('s32', 0),
         week_no: K.ITEM('s32', 0),
-        ng_illust: K.ARRAY('s32', Array(10).fill(0)),
-        sel_ranking: K.ARRAY('s16', Array(10).fill(-1)),
-        up_ranking: K.ARRAY('s16', Array(10).fill(-1)),
+        team_day: K.ITEM('s32', 0),
+        ng_illust: K.ARRAY('s32', Array(64).fill(-1)),
+        sel_ranking: K.ARRAY('s16', stats.pad(await stats.hitChart(version, 10, GAME_MAX_MUSIC_ID - 1), 10)),
+        up_ranking: K.ARRAY('s16', stats.pad(await stats.recentChart(version, 10, 7, GAME_MAX_MUSIC_ID - 1), 10)),
     };
 
     return send.object(result);
@@ -60,6 +64,7 @@ export const read = async (req: EamuseInfo, data: any, send: EamuseSend): Promis
 export const getProfile = async (refid: string, name?: string) => {
     const profile = await utils.readProfile(refid);
     const rivals = await utils.readRivals(refid);
+    const play = stats.view(await stats.readStats(refid, version), 3);
 
     if (name && name.length > 0) {
         profile.name = name;
@@ -92,15 +97,14 @@ export const getProfile = async (refid: string, name?: string) => {
             clear_medal_sub: K.ARRAY('u8', clear_medal_sub),
             active_fr_num: K.ITEM('u8', rivals.rivals.length),
 
-            // TODO: replace with real data
-            total_play_cnt: K.ITEM('s32', 100),
-            today_play_cnt: K.ITEM('s16', 50),
-            consecutive_days: K.ITEM('s16', 365),
-            latest_music: K.ARRAY('s16', [-1, -1, -1]),
+            total_play_cnt: K.ITEM('s32', play.total),
+            today_play_cnt: K.ITEM('s16', play.today),
+            consecutive_days: K.ITEM('s16', play.consecutive),
+            latest_music: K.ARRAY('s16', play.latest),
         },
         player_card: {
-            // TODO: replace with real data
-            best_music: K.ARRAY('s16', [-1, -1, -1]),
+            best_music: K.ARRAY('s16', [-1, -1, -1]),     // filled below from the play counts
+            is_open: K.ITEM('s8', 1),
         },
         netvs: {
             get_ojama: K.ARRAY('s32', [0, 0]),
@@ -128,6 +132,22 @@ export const getProfile = async (refid: string, name?: string) => {
     const params = await utils.readParams(refid, version);
     utils.addExtraData(player, params, extraData);
 
+    // navigate: three slots, each saved from its own node
+    player.navigate = [0, 1, 2].map(i => {
+        const n = _.get(params, `params.navigate_${i}`, {});
+        const v = (k: string) => (n[k] === undefined || n[k] === null) ? -1 : n[k];
+        return {
+            genre: K.ITEM('s8', v('genre')),
+            image: K.ITEM('s8', v('image')),
+            level: K.ITEM('s8', v('level')),
+            ojama: K.ITEM('s8', v('ojama')),
+            limit_num: K.ITEM('s16', v('limit_num')),
+            button: K.ITEM('s8', v('button')),
+            life: K.ITEM('s8', v('life')),
+            progress: K.ITEM('s16', v('progress')),
+        };
+    });
+
     player.player_card.best_music = K.ARRAY('s16', myBest.slice(0, 3));
 
     return player;
@@ -140,8 +160,23 @@ export const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promi
     const refid = $(data).attr()['ref_id'];
     if (!refid) return send.deny();
 
+    // fantasia saves twice per credit; the save with is_not_gameover=1 only carries jubeat collabo
+    // data and must not count the songs and the credit a second time.
+    if ($(data).number('is_not_gameover', 0) == 1 || $(data).attr()['is_not_gameover'] == '1') {
+        const profile = await utils.readProfile(refid);
+        return send.object({ pref: K.ITEM('s8', -1), name: K.ITEM('str', profile.name) });
+    }
+
     const params = await utils.readParams(refid, version);
     utils.getExtraData(data, params, extraData);
+    $(data).elements('navigate').slice(0, 3).forEach((n, i) => {
+        const slot: any = {};
+        for (const k of ['genre', 'image', 'level', 'ojama', 'limit_num', 'button', 'life', 'progress']) {
+            const v = n.number(k, NaN);
+            if (!isNaN(v)) slot[k] = v;
+        }
+        params.params[`navigate_${i}`] = slot;
+    });
     await utils.writeParams(refid, version, params);
 
     const scoresData = await utils.readScores(refid, version, true);
@@ -154,10 +189,12 @@ export const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promi
             1: 2,
             3: 3,
         }[scoreData.number('sheet')];
+        if (sheet === undefined || music < 0) continue;
         const clear_type = {
             1: 100,
             2: 200,
             3: 300,
+            4: 400,     // easy clear
             5: 500,
             6: 600,
             7: 700,
@@ -174,24 +211,39 @@ export const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promi
             scoresData.scores[key] = {
                 score,
                 cnt: 1,
-                clear_type
+                clear_type: clear_type || 0
             };
         } else {
             scoresData.scores[key] = {
                 score: Math.max(score, scoresData.scores[key].score),
                 cnt: scoresData.scores[key].cnt + 1,
-                clear_type: Math.max(clear_type, scoresData.scores[key].clear_type || 0)
+                clear_type: Math.max(clear_type || 0, scoresData.scores[key].clear_type || 0)
             };
         }
     }
 
-    utils.writeScores(refid, version, scoresData);
+    await utils.writeScores(refid, version, scoresData);
+
+    await stats.recordMusic(refid, version, $(data).elements('stage').filter(s => [0, 1, 2, 3].indexOf(s.number('sheet', -1)) >= 0).map(s => s.number('no', -1)));
+    await stats.recordCredit(refid, version, params.params.chara);
 
     const profile = await utils.readProfile(refid);
 
+    const card = (k: string, i: number, d: number) => { const v = _.get(params, `params.${k}`, d); return _.isArray(v) ? _.defaultTo(v[i], d) : v; };
     const result = {
         pref: K.ITEM('s8', -1),
-        name: K.ITEM('str', profile.name)
+        name: K.ITEM('str', profile.name),
+        chara: K.ITEM('s16', _.defaultTo(params.params.chara, -1)),
+        frame: K.ITEM('u8', card('frame', 0, 0)),
+        base: K.ITEM('u8', card('base', 0, 0)),
+        seal_1: K.ITEM('u8', card('seal', 0, 0)),
+        seal_2: K.ITEM('u8', card('seal', 1, 0)),
+        title_1: K.ITEM('u8', card('title', 0, 0)),
+        title_2: K.ITEM('u8', card('title', 1, 1)),
+        recommend_1: K.ITEM('s16', -1),
+        recommend_2: K.ITEM('s16', -1),
+        recommend_3: K.ITEM('s16', -1),
+        message: K.ITEM('str', ''),
     }
 
     send.object(result);
@@ -202,6 +254,7 @@ export const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promi
  */
 export const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> => {
     const refid = $(data).attr()['ref_id'];
+    if (!refid) return send.deny();
     const rivals = await utils.readRivals(refid);
     let result = {
         friend: []
@@ -211,13 +264,13 @@ export const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Prom
         const profile = await utils.readProfile(rival);
         const params = await utils.readParams(rival, version);
 
-        const scores = await getScores(rival);
+        const scores = await getScores(rival, true);
 
         result.friend.push({
             open: K.ITEM('s8', 1),
             g_pm_id: K.ITEM('str', profile.friendId),
             name: K.ITEM('str', profile.name),
-            chara: K.ITEM('s16', params.params.chara || -1),
+            chara: K.ITEM('s16', _.defaultTo(params.params.chara, -1)),
             clear_medal: K.ARRAY('u16', scores.clear_medal),
             hiscore: K.ITEM('bin', Buffer.from(scores.hiscore_array))
         });
@@ -230,11 +283,12 @@ export const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Prom
  * Read the user scores and format them
  * @param refid ID of the user
  */
-const getScores = async (refid: string) => {
+const getScores = async (refid: string, forFriend: boolean = false) => {
     let hiscore_array = Array(Math.floor((((GAME_MAX_MUSIC_ID * 4) * 17) + 7) / 8)).fill(0);
     let clear_medal = Array(GAME_MAX_MUSIC_ID).fill(0);
 
-    const scoresData = await utils.readScores(refid, version);
+    // a rival's records of this version only (score sharing applies to the player's own records)
+    const scoresData = await utils.readScores(refid, version, forFriend);
     const playCount = new Map();
     for (const key in scoresData.scores) {
         const keyData = key.split(':');
@@ -242,7 +296,7 @@ const getScores = async (refid: string) => {
         const music = parseInt(keyData[0], 10);
         const sheet = parseInt(keyData[1], 10);
 
-        if (music > GAME_MAX_MUSIC_ID) {
+        if (music < 0 || music >= GAME_MAX_MUSIC_ID) {
             continue;
         }
         if ([0, 1, 2, 3].indexOf(sheet) == -1) {
@@ -261,6 +315,7 @@ const getScores = async (refid: string) => {
             900: 10,
             1000: 11,
             1100: 15,
+            1200: 5,    // High Cheers' LONG POP off clear, shown as a clear like the EASY clear
         }[score.clear_type] || 0;
         clear_medal[music] = clear_medal[music] | (medal << (sheet * 4));
 
@@ -324,13 +379,4 @@ const extraData: ExtraData = {
     sp: { type: 's32', path: 'sp_data', default: 0 },
 
     reflec: { type: 's8', path: 'reflec_data', default: [0, 0], isArray: true },
-
-    genre: { type: 's8', path: 'navigate', default: 0 },
-    image: { type: 's8', path: 'navigate', default: 0 },
-    level: { type: 's8', path: 'navigate', default: 0 },
-    ojama: { type: 's8', path: 'navigate', default: 0 },
-    limit_num: { type: 's16', path: 'navigate', default: 0 },
-    button__1: { type: 's8', path: 'navigate', default: 0 },
-    life: { type: 's8', path: 'navigate', default: 0 },
-    progress: { type: 's16', path: 'navigate', default: 0 },
 }

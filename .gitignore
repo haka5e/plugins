@@ -15,3 +15,4 @@ tsconfig.json
 # Runtime-generated Pop'n Music assets
 popn@asphyxia/custom_assets/
 popn@asphyxia/webui/asset/
+popn@asphyxia/play_share/

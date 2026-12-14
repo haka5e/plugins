@@ -1,0 +1,48 @@
+//-
+  Server-wide default play options for High Cheers (handler/options.ts, editor in play-options.js).
+
+div
+  .card
+    .card-header
+      p.card-header-title
+        span.icon
+          i.mdi.mdi-tune-vertical
+        | High Cheers default options
+    .card-content
+      p.mb-4.has-text-grey
+        | Used for options a card has not saved yet, such as a new card's first play.
+        | Saved card options are not changed. To change a card's options, use its Play Options tab.
+      #popn-def-status.notification.is-hidden
+      #popn-def-editor
+      .po-bar
+        span.po-note#popn-def-state
+        button.button.is-light#popn-def-reset(type="button") Reset to plugin defaults
+        button.button.is-link#popn-def-save(type="button" disabled) Save
+  script(src="static/play-options.js")
+  script.
+    (() => {
+      if (window.popnOptionDefaultsLoaded) return;
+      window.popnOptionDefaultsLoaded = true;
+      const { call, editor } = window.PopnOptions;
+      const $ = (id) => document.getElementById(id);
+      const status = $('popn-def-status');
+      const say = (text, kind) => { status.className = 'notification ' + kind; status.textContent = text; if (kind === 'is-success') setTimeout(() => { status.className = 'notification is-hidden'; }, 2500); };
+      let current = null;
+      const load = () => call('pnmOptionFields', {}).then((data) => {
+        const custom = data.defaults || {};
+        $('popn-def-state').textContent = Object.keys(custom).length ? 'Using server defaults.' : 'Using plugin defaults.';
+        current = editor($('popn-def-editor'), data.fields, Object.assign({}, data.builtin, custom));
+        $('popn-def-save').disabled = true;
+        current.onChange((changed) => { $('popn-def-save').disabled = !changed; });
+      }).catch(() => say('Could not reach the server.', 'is-danger'));
+      $('popn-def-save').addEventListener('click', () => call('pnmSaveOptionDefaults', { values: current.values() }).then((data) => {
+        if (data.ok) { say('Defaults saved.', 'is-success'); load(); } else say('Could not save.', 'is-danger');
+      }));
+      $('popn-def-reset').addEventListener('click', () => {
+        if (!confirm('Remove the server defaults and go back to the plugin defaults?')) return;
+        call('pnmSaveOptionDefaults', { mode: 'reset' }).then((data) => {
+          if (data.ok) { say('Back to plugin defaults.', 'is-success'); load(); } else say('Could not reset.', 'is-danger');
+        });
+      });
+      load();
+    })();

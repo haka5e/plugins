@@ -352,10 +352,13 @@ div
             const officialItems = !{JSON.stringify(officialBoxAssets)}[officialKey] || [];
             const custom = customKind ? customItems.filter((entry) => entry.kind === customKind) : [];
             const items = [...new Map([...gameItems, ...officialItems, ...custom].map((entry) => [String(entry.id), entry])).values()].sort((a, b) => a.id - b.id);
-            select.append(new Option('Default', '0'));
-            for (const item of items) select.append(new Option(item.label, item.id));
+            // Item ids are file numbers (cover0001.ifs = 1), the game counts from 0: it shows
+            // file N + 1 for the value N it is sent, so each option carries id - 1.
+            const gameValue = (item) => String(Number(item.id) - 1);
+            if (!items.some((item) => Number(item.id) === 1)) select.append(new Option('Default', '0'));
+            for (const item of items) select.append(new Option(item.label, gameValue(item)));
             select.value = String(currentId || 0);
-            const update = () => { const item = items.find((entry) => String(entry.id) === select.value); image.onerror = () => { image.onerror = null; image.src = `static/asset/official_preview/${officialKey}_${String(select.value).padStart(4, '0')}.png`; }; image.src = item ? `static/asset/${item.image}` : ''; };
+            const update = () => { const item = items.find((entry) => gameValue(entry) === select.value); image.onerror = () => { image.onerror = null; image.src = `static/asset/official_preview/${officialKey}_${String(Number(select.value) + 1).padStart(4, '0')}.png`; }; image.src = item ? `static/asset/${item.image}` : ''; };
             select.addEventListener('change', update); update();
           };
           bindPreview('popn-lane-cover', 'popn-lane-cover-preview', 'static/asset/lane_cover/catalog.json', 'cover', #{decor.lane_cover || 0}, 'lane_cover');

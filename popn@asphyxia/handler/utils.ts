@@ -44,6 +44,7 @@ export const getExtraData = (data: any, params: Params, extraData: ExtraData) =>
         }
 
         let value = _.get(data, path + fieldName + '.@content');
+        // a field the game did not send keeps its saved value (e.g. Walker progress while the Zoo runs)
         if (value === undefined || value === null) {
             continue;
         }
@@ -54,6 +55,20 @@ export const getExtraData = (data: any, params: Params, extraData: ExtraData) =>
 
         _.set(params, `params.${field}`, value);
     }
+}
+
+/**
+ * Runs `job` once every earlier job with the same key has finished. Saving reads a whole document and writes it
+ * back; the game (write_music, player.write) and the WebUI option pages change a card's documents through this,
+ * so one does not write back a copy that misses what the other just saved. A job must not wait for its own key.
+ */
+const locks = new Map<string, Promise<void>>();
+export const withLock = <T>(key: string, job: () => Promise<T>): Promise<T> => {
+    const result = (locks.get(key) || Promise.resolve()).then(job);
+    const tail = result.then(() => { }, () => { });
+    locks.set(key, tail);
+    tail.then(() => { if (locks.get(key) === tail) locks.delete(key); });
+    return result;
 }
 
 export const readProfile = async (refid: string): Promise<Profile> => {
@@ -123,6 +138,15 @@ export const readScores = async (refid: string, version: string, forceVersion: b
     }
 }
 
+/**
+ * Clear medals kept as 100-1200 (1-12 x 100, the High Cheers numbers). The numbers are in order of how good the
+ * medal is, except 1200: High Cheers' clear with LONG POP off (official guide, "clear medal"; music select picture
+ * meda_l), a special clear like the EASY gauge clear (400). It ranks between that and the plain clear (500).
+ */
+export const clearRank = (clearType: any): number => Number(clearType) == 1200 ? 450 : Number(clearType) || 0;
+/** The better of two clear medals. */
+export const betterClear = (a: any, b: any): number => clearRank(a) >= clearRank(b) ? Number(a) || 0 : Number(b) || 0;
+
 const normalizeClearType = (score: any): number => {
     const raw = Math.max(Number(score?.clearmedal) || 0, Number(score?.clear_type) || 0);
     if (raw >= 100) return raw;
@@ -147,7 +171,7 @@ const mergeScoreEntry = (current: any, incoming: any) => {
         ..._.cloneDeep(best),
         score: Math.max(Number(current.score) || 0, normalizedIncoming.score),
         cnt: (Number(current.cnt) || 0) + normalizedIncoming.cnt,
-        clear_type: Math.max(normalizeClearType(current), normalizedIncoming.clear_type),
+        clear_type: betterClear(normalizeClearType(current), normalizedIncoming.clear_type),
     };
     if (options !== undefined) merged.options = options;
     return merged;
@@ -169,7 +193,8 @@ export const writeScores = async (refid: string, version: string, scores: Scores
 
 export const readAchievements = async (refid: string, version: string, defaultValue: Achievements): Promise<Achievements> => {
     const achievements = await DB.FindOne<Achievements>(refid, { collection: 'achievements', version });
-    return achievements || defaultValue;
+    // a copy: the default object is shared by every card, writes change what they get
+    return achievements || _.cloneDeep(defaultValue);
 }
 
 export const writeAchievements = async (refid: string, version: string, achievements: Achievements) => {

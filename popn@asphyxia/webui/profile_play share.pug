@@ -1,0 +1,532 @@
+//-
+  PLAY SHARE gallery of one card (handler/playshare.ts): the results shared on the High Cheers result screen,
+  drawn as the official PLAY SHARE picture, a page at a time.
+
+div
+  style.
+    .popn-share-help { color:#566078; font-size:.9rem; margin-bottom:.75rem; }
+    .popn-share-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(360px,1fr)); gap:1rem; }
+    .popn-share-item { overflow:hidden; border:3px solid #5c61b8; border-radius:14px; background:#f6f7ff; box-shadow:0 3px 0 #f5a3af; }
+    .popn-share-item canvas { display:block; width:100%; height:auto; aspect-ratio:3 / 2; background:#fff; }
+    .popn-share-actions { display:flex; align-items:center; justify-content:space-between; gap:.7rem; padding:.55rem .75rem; }
+    .popn-share-actions .buttons { margin:0; } .popn-share-actions .buttons .button { margin-bottom:0; }
+    .popn-share-date { color:#586078; font-size:.78rem; }
+    .popn-share-head { display:flex; align-items:center; justify-content:space-between; gap:1rem; margin-bottom:.75rem; }
+    #popn-share-pages { margin-top:1.25rem; }
+  .card
+    .card-header
+      p.card-header-title
+        span.icon
+          i.mdi.mdi-image-multiple
+        | Play Share Gallery
+    .card-content
+      .popn-share-head
+        p.popn-share-help.mb-0 Results you shared with PLAY SHARE on the result screen. Download any as a full size PNG.
+        span.has-text-grey.is-size-7#popn-share-count
+      #popn-share-empty.p-4.has-text-grey Loading...
+      #popn-share-gallery.popn-share-grid
+      nav.pagination.is-centered.is-small#popn-share-pages(role="navigation" aria-label="pagination")
+  script.
+    (() => {
+      if (window.popnPlayShareLoaded) return;
+      window.popnPlayShareLoaded = true;
+          const gallery = document.getElementById('popn-share-gallery');
+          const empty = document.getElementById('popn-share-empty');
+          const sheetNames = ['LIGHT', 'NORMAL', 'HYPER', 'EX'];
+          const rankNames = ['', 'E', 'D', 'C', 'B', 'B+', 'A', 'A+', 'AA', 'AA+', 'AAA', 'S', 'S+'];
+          const loadImage = (url) => new Promise((resolve) => {
+            const image = new Image(); image.onload = () => resolve(image); image.onerror = () => resolve(null); image.src = url;
+          });
+          const rounded = (context, x, y, width, height, radius, fill, stroke, lineWidth = 1) => {
+            context.beginPath(); context.roundRect(x, y, width, height, radius);
+            if (fill) { context.fillStyle = fill; context.fill(); }
+            if (stroke) { context.lineWidth = lineWidth; context.strokeStyle = stroke; context.stroke(); }
+          };
+          const fitText = (context, text, x, y, maxWidth, size, color, weight = 800, align = 'left') => {
+            context.font = `${weight} ${size}px "Arial","Yu Gothic",sans-serif`;
+            while (size > 16 && context.measureText(String(text)).width > maxWidth) {
+              size -= 2; context.font = `${weight} ${size}px "Arial","Yu Gothic",sans-serif`;
+            }
+            context.fillStyle = color; context.textAlign = align; context.textBaseline = 'middle'; context.fillText(String(text), x, y, maxWidth);
+          };
+          const optionLabel = (value, labels, fallback = 'OFF') => labels[value] || (value ? String(value) : fallback);
+          const difficultyColors = ['#76c9ff', '#7bdd73', '#f2d357', '#ff78a8'];
+          const findMusic = (catalog, id) => catalog.find((entry) => Number(entry.id) === Number(id));
+          // Card background, header (date, player, title) and the character panel.
+          const drawFrame = async (canvas, result, character, title, cleared) => {
+            canvas.width = 1308; canvas.height = 880;
+            const context = canvas.getContext('2d');
+            const background = context.createLinearGradient(0, 0, 1308, 880); background.addColorStop(0, '#fff7d8'); background.addColorStop(.48, '#f4fff0'); background.addColorStop(1, '#ffe6ef'); context.fillStyle = background; context.fillRect(0, 0, 1308, 880);
+            context.fillStyle = 'rgba(82,176,155,.12)'; for (let y = 0; y < 880; y += 72) for (let x = (y / 72 % 2) * 36; x < 1308; x += 72) { context.beginPath(); context.arc(x, y, 7, 0, Math.PI * 2); context.fill(); }
+            rounded(context, 8, 8, 1292, 864, 24, 'rgba(255,255,255,.55)', '#ff7898', 10);
+            rounded(context, 18, 18, 545, 82, 19, '#fffdf5', '#ff7da0', 7);
+            fitText(context, 'CARDNAME', 34, 39, 190, 27, '#173a6b', 900);
+            const played = new Date(Number(result.playedAt || 0) * 1000);
+            const dateText = Number.isNaN(played.getTime()) ? '-' : played.toLocaleString('sv-SE').replace('T', ' ');
+            fitText(context, dateText, 34, 75, 275, 25, '#242946', 800);
+            fitText(context, result.playerName || '-', 535, 70, 210, 31, '#242946', 900, 'right');
+            fitText(context, title, 1280, 58, 690, 64, cleared ? '#f0802f' : '#64728b', 900, 'right');
+
+            rounded(context, 18, 116, 552, 742, 18, '#f6efff', '#7d65b7', 7);
+            const charImage = character && character.image ? await loadImage(`static/asset/${character.image}`) : null;
+            if (charImage) {
+              const scale = Math.min(525 / charImage.naturalWidth, 715 / charImage.naturalHeight);
+              const width = charImage.naturalWidth * scale; const height = charImage.naturalHeight * scale;
+              context.drawImage(charImage, 18 + (552 - width) / 2, 126 + (722 - height) / 2, width, height);
+            } else {
+              fitText(context, character ? character.name : `CHARACTER ${result.characterId}`, 294, 470, 500, 34, '#6e5b96', 800, 'center');
+            }
+            return context;
+          };
+          const drawCard = async (canvas, result, musicCatalog, character) => {
+            const music = findMusic(musicCatalog, result.music);
+            const cleared = Number(result.clearType) >= 500;
+            const context = await drawFrame(canvas, result, character, cleared ? 'Stage Clear!!' : 'Stage Failed', cleared);
+            if (Number(result.superExtra) > 0) {
+              rounded(context, 30, 774, 290, 68, 15, '#ff4d8d', '#fff', 5); fitText(context, `SUPER EXTRA  LEVEL ${result.exGaugeLevel || 0}`, 175, 808, 270, 25, '#fff', 900, 'center');
+            }
+
+            rounded(context, 590, 116, 88, 68, 14, difficultyColors[result.sheet] || '#ff78a8', '#26365f', 5);
+            fitText(context, sheetNames[result.sheet] || `S${result.sheet}`, 634, 150, 82, 27, '#172350', 900, 'center');
+            rounded(context, 690, 116, 475, 142, 15, '#17233f', '#ff7898', 6);
+            const banner = context.createLinearGradient(690, 116, 1165, 258); banner.addColorStop(0, '#2b1647'); banner.addColorStop(.5, '#a43b78'); banner.addColorStop(1, '#ff9a49'); context.fillStyle = banner; context.fillRect(699, 125, 457, 124);
+            fitText(context, music ? music.title : `MUSIC ${result.music}`, 927, 166, 430, 35, '#fff', 900, 'center');
+            fitText(context, music ? music.genre : '', 927, 216, 430, 24, '#fff4b0', 800, 'center');
+            rounded(context, 1176, 116, 112, 142, 15, '#fb557e', '#27365e', 6);
+            fitText(context, rankNames[result.clearRank] || '-', 1232, 185, 100, 56, '#fff6a7', 900, 'center');
+
+            fitText(context, 'GROOVE GAUGE', 598, 286, 300, 23, '#fa7b45', 900);
+            const rawGauge = Number(result.gauge || 0); const filled = Math.max(0, Math.min(20, Math.round(rawGauge / 1023 * 20)));
+            for (let index = 0; index < 20; index++) { const active = index < filled; rounded(context, 600 + index * 34, 308, 27, 57, 6, active ? (index < 16 ? '#48aaf4' : '#ff8b3d') : '#ccd1db', '#fff', 3); }
+            rounded(context, 590, 378, 698, 250, 15, '#17365f', '#ff7898', 7);
+            fitText(context, 'SCORE', 630, 416, 230, 39, '#ffcb33', 900);
+            fitText(context, String(result.score || 0).padStart(5, '0'), 1262, 416, 350, 55, '#fff4b2', 900, 'right');
+            if (result.newRecord) { fitText(context, 'New Record!!', 630, 463, 290, 31, '#ff839e', 900); fitText(context, `+${result.scoreDelta || 0}`, 1258, 463, 180, 31, '#fff4b2', 900, 'right'); }
+            const stats = [['COOL', result.cool], ['GREAT', result.great], ['GOOD', result.good], ['BAD', result.bad], ['COMBO', result.combo]];
+            stats.forEach(([label, value], index) => { const column = index < 3 ? 0 : 1; const row = column ? index - 3 : index; const x = column ? 965 : 630; const y = 510 + row * 40; fitText(context, label, x, y, 180, 26, label === 'BAD' ? '#74e0d2' : '#ff82b1', 900); fitText(context, value || 0, x + 265, y, 120, 29, '#fff', 900, 'right'); });
+            fitText(context, `TIMING   FAST ${String(result.fast || 0).padStart(4, '0')}   SLOW ${String(result.slow || 0).padStart(4, '0')}`, 1260, 603, 610, 24, '#dceaff', 800, 'right');
+
+            const options = result.options || {};
+            const boxes = [
+              ['HI-SPEED', Number(options.hispeed || 0) ? (Number(options.hispeed) / 10).toFixed(1) : '-'],
+              ['ADJUST', `${Number(options.judge_ad || 0) >= 0 ? '+' : ''}${Number(options.judge_ad || 0)}`],
+              ['POP-KUN', optionLabel(Number(options.popkun || 0), { 0:'NORMAL' }, 'NORMAL')],
+              ['GAUGE', optionLabel(Number(options.gauge_type || result.gaugeType || 0), { 0:'NORMAL', 1:'EASY', 2:'DANGER' }, 'NORMAL')],
+              ['HIDDEN', Number(options.hidden) ? `ON ${options.hidden_rate || ''}` : 'OFF'],
+              ['SUDDEN', Number(options.sudden) ? `ON ${options.sudden_rate || ''}` : 'OFF'],
+              ['GUIDE SE', Number(options.guide_se) ? `ON ${options.guide_se_vol || ''}` : 'OFF'],
+              ['LONG POP', Number(options.long_pop) ? 'ON' : 'OFF'],
+              ['JUDGE', optionLabel(Number(options.judge || 0), { 0:'OFF', 1:'FAST/SLOW' })],
+              ['RANDOM', optionLabel(Number(options.randmir || 0), { 0:'OFF', 1:'MIRROR', 2:'RANDOM', 3:'S-RANDOM' })],
+              ['LIFT', Number(options.lift) ? String(options.lift_rate || 'ON') : 'OFF'],
+              ['ROOF', Number(options.roof) ? String(options.roof) : 'OFF'],
+              ['G-SE VOL', String(options.guide_se_vol ?? 3)],
+            ];
+            const boxWidth = 91; const boxHeight = 91; const gap = 8; const startX = 590; const top = 646;
+            boxes.forEach(([label, value], index) => { const column = index % 7; const row = Math.floor(index / 7); const x = startX + column * (boxWidth + gap); const y = top + row * (boxHeight + 8); rounded(context, x, y, boxWidth, boxHeight, 10, index % 2 ? '#fff4d8' : '#edfaff', '#54739b', 4); fitText(context, label, x + boxWidth / 2, y + 25, boxWidth - 8, 16, '#29395c', 900, 'center'); fitText(context, value, x + boxWidth / 2, y + 63, boxWidth - 8, 18, '#20396e', 900, 'center'); });
+          };
+          // Game style PLAY SHARE card: drawn from the game's own result screen pictures (static/asset/playshare/).
+          const PS_ROOT = 'static/asset/playshare/';
+          const psImages = new Map();
+          const psImage = (relative) => {
+            if (!psImages.has(relative)) {
+              psImages.set(relative, new Promise((resolve) => {
+                const image = new Image(); image.onload = () => resolve(image); image.onerror = () => resolve(null); image.src = PS_ROOT + relative;
+              }));
+            }
+            return psImages.get(relative);
+          };
+          const psPart = (name) => psImage(`result/${name}.png`);
+          const psRounded = (context, x, y, width, height, radius) => { context.beginPath(); context.roundRect(x, y, width, height, radius); };
+          const psDraw = (context, image, x, y, scale = 1, align = 'left') => {
+            if (!image) return 0;
+            const width = image.naturalWidth * scale, height = image.naturalHeight * scale;
+            const left = align === 'right' ? x - width : align === 'center' ? x - width / 2 : x;
+            context.drawImage(image, left, y, width, height);
+            return width;
+          };
+          const psText = (context, text, x, y, size, color, options = {}) => {
+            context.save();
+            context.font = `${options.weight || 900} ${options.italic ? 'italic ' : ''}${size}px ${options.font || '"Arial Black","Arial","Yu Gothic",sans-serif'}`;
+            if (options.spacing && 'letterSpacing' in context) context.letterSpacing = options.spacing;
+            context.textAlign = options.align || 'left'; context.textBaseline = 'middle';
+            let width = context.measureText(String(text)).width;
+            if (options.maxWidth && width > options.maxWidth) { context.font = context.font.replace(`${size}px`, `${Math.floor(size * options.maxWidth / width)}px`); }
+            if (options.stroke) { context.lineJoin = 'round'; context.lineWidth = options.strokeWidth || 6; context.strokeStyle = options.stroke; context.strokeText(String(text), x, y); }
+            if (options.thicken) { context.lineJoin = 'round'; context.lineWidth = options.thicken; context.strokeStyle = color; context.strokeText(String(text), x, y); }
+            context.fillStyle = color; context.fillText(String(text), x, y);
+            context.restore();
+          };
+
+          // medal: clear_type is saved as 100..1200 (the game's 1..12)
+          const psMedal = (clearType) => {
+            const value = Math.round(Number(clearType || 0) / 100);
+            if (value >= 12) return { kind: 'perfect', base: 'base_pa' };
+            if (value >= 9) return { kind: 'full', base: ['base_fu3', 'base_fu2', 'base_fu'][value - 9] };
+            if (value >= 6) return { kind: 'clear', base: ['base_cl3', 'base_cl2', 'base_cl'][value - 6] };
+            if (value === 5) return { kind: 'easy', base: 'base_easy' };
+            return { kind: 'failed', base: value >= 2 ? ['base_fa3', 'base_fa2', 'base_fa'][value - 2] : 'base_fa3' };
+          };
+          const PS_THEMES = {
+            clear:   { waves: ['#ff8a3d', '#ffc23d', '#ffe36a'], tint: null, gauge: 'grv_base_red', panel: '#8ad97b' },
+            easy:    { waves: ['#7ccf4f', '#b8e65a', '#fff07a'], tint: null, gauge: 'grv_base_red', panel: '#8ad97b' },
+            full:    { waves: ['#36b65a', '#8fd94a', '#d8f27a'], tint: null, gauge: 'grv_base_red', panel: '#8ad97b' },
+            perfect: { waves: ['#ff6fa8', '#ffb3d4', '#ffe58a'], tint: null, gauge: 'grv_base_red', panel: '#ffb0cf' },
+            failed:  { waves: ['#3e6fd6', '#6f9cf0', '#a9c8ff'], tint: 'rgba(70, 120, 230, 0.32)', gauge: 'grv_base_blue', panel: '#8ab4f0' },
+            extra:   { waves: ['#8f4cff', '#d25cff', '#ff7ad6'], tint: 'rgba(60, 20, 120, 0.25)', gauge: 'grv_base_ex', panel: '#c59bff' },
+          };
+          // clear words, as letter pictures (with a shadow picture each); 0 = space
+          const PS_WORDS = {
+            clear:   { prefix: 'txt_c', letters: [1, 2, 3, 4, 5, 0, 6, 7, 8, 9, 10, 11] },
+            easy:    { prefix: 'txt_c', letters: [1, 2, 3, 4, 5, 0, 6, 7, 8, 9, 10, 11] },
+            failed:  { prefix: 'txt_fa', letters: [1, 2, 3, 4, 5, 6, 7] },
+            full:    { prefix: 'txt_full', letters: [1, 2, 3, 3, 0, 5, 6, 7, 8, 6, 10], shadow: [1, 2, 3, 4, 0, 5, 6, 7, 8, 9, 10] },
+            perfect: { prefix: 'txt_p', letters: [1, 2, 3, 4, 5, 6, 7, 8] },
+          };
+          const PS_RANKS = ['', 'e', 'd', 'c', 'b', 'bp', 'a1', 'a1p', 'a2', 'a2p', 'a3', 's', 'sp'];
+          const PS_KC = ['kc_base_easy', 'kc_base_n', 'kc_base_h', 'kc_base_ex'];
+
+          const psWaves = (context, colors, top, width, height) => {
+            colors.forEach((color, index) => {
+              const base = top + index * 26;
+              context.beginPath(); context.moveTo(0, height);
+              for (let x = 0; x <= width; x += 8) context.lineTo(x, base + Math.sin((x / width) * Math.PI * 3 + index * 1.7) * 14);
+              context.lineTo(width, height); context.closePath(); context.fillStyle = color; context.fill();
+            });
+          };
+
+          const psDigits = async (context, prefix, text, x, y, scale, align = 'right', gap = 0.86) => {
+            const glyphs = await Promise.all([...String(text)].map((ch) => (/\d/.test(ch) ? psPart(`${prefix}${ch}`) : Promise.resolve(null))));
+            const widths = glyphs.map((g) => (g ? g.naturalWidth * scale * gap : 0));
+            let left = align === 'right' ? x - widths.reduce((a, b) => a + b, 0) : x;
+            glyphs.forEach((glyph, index) => { if (glyph) { context.drawImage(glyph, left, y, glyph.naturalWidth * scale, glyph.naturalHeight * scale); } left += widths[index]; });
+          };
+
+          // The card follows the layout of the official PLAY SHARE picture (e-amusement app, 3:2), at 1200 x 800.
+          const PS_SHEETS = [
+            { name: 'EASY',   band: ['#d8f0ff', '#8fcaff'], wave: '#5aa8f0', border: '#3a86d8', text: '#14408c' },
+            { name: 'NORMAL', band: ['#dcf8cc', '#9be07f'], wave: '#5cc24a', border: '#3fae3a', text: '#1d5512' },
+            { name: 'HYPER',  band: ['#fff6bd', '#f5d84a'], wave: '#e8b81c', border: '#d6a000', text: '#6e4300' },
+            { name: 'EX',     band: ['#ffe0ec', '#ff9cc2'], wave: '#f2679a', border: '#e2456f', text: '#8f0d36' },
+          ];
+          const psWave = (context, colors, top, width, height, amplitude = 14, waves = 3) => {
+            colors.forEach((color, index) => {
+              const base = top + index * 24;
+              context.beginPath(); context.moveTo(0, height);
+              for (let x = 0; x <= width; x += 8) context.lineTo(x, base + Math.sin((x / width) * Math.PI * waves + index * 1.9) * amplitude);
+              context.lineTo(width, height); context.closePath(); context.fillStyle = color; context.fill();
+            });
+          };
+          // the game's narrow gothic (Asset Update copies plain_data/sys/wkmrgoth.ttf), for the date, name and timing
+          const PS_GOTHIC = '"PopnShareGothic","Consolas","Courier New",monospace';
+          let psFontLoad;
+          const psFont = () => {
+            if (!psFontLoad) {
+              psFontLoad = fetch(PS_ROOT + 'font/wkmrgoth.ttf')
+                .then((response) => (response.ok ? response.arrayBuffer() : Promise.reject(new Error(String(response.status)))))
+                .then((data) => new FontFace('PopnShareGothic', data).load())
+                .then((face) => { document.fonts.add(face); return true; })
+                .catch(() => false);
+            }
+            return psFontLoad;
+          };
+          const psSlice = (context, image, sx, sy, sw, sh, dx, dy, dw, dh) => { if (image) context.drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh); };
+          // the columns of a picture that are not transparent
+          const psOpaqueCache = new Map();
+          const psOpaque = (image) => {
+            if (psOpaqueCache.has(image)) return psOpaqueCache.get(image);
+            const probe = document.createElement('canvas'); probe.width = image.naturalWidth; probe.height = image.naturalHeight;
+            const probeContext = probe.getContext('2d'); probeContext.drawImage(image, 0, 0);
+            const pixels = probeContext.getImageData(0, 0, probe.width, probe.height).data;
+            let leftEdge = probe.width, rightEdge = 0;
+            for (let y = 0; y < probe.height; y++) for (let x = 0; x < probe.width; x++) {
+              if (pixels[(y * probe.width + x) * 4 + 3] > 24) { if (x < leftEdge) leftEdge = x; if (x + 1 > rightEdge) rightEdge = x + 1; }
+            }
+            const box = rightEdge > leftEdge ? { left: leftEdge, right: rightEdge } : { left: 0, right: image.naturalWidth };
+            psOpaqueCache.set(image, box);
+            return box;
+          };
+
+          const drawGameCard = async (canvas, result, musicCatalog, character) => {
+            const W = 1200, H = 800;
+            canvas.width = W; canvas.height = H;
+            const context = canvas.getContext('2d');
+            const medal = psMedal(result.clearType);
+            const superExtra = Number(result.superExtra) > 0;
+            const failed = medal.kind === 'failed';
+            const sheet = PS_SHEETS[Number(result.sheet)] || PS_SHEETS[3];
+            const background = await psImage(superExtra ? 'bg/bg_wide_extra.png' : 'bg/bg_wide.png');
+            if (!background) return false;
+            await psFont();
+
+            // background: cream, the play background faintly, orange waves along the bottom
+            context.fillStyle = superExtra ? '#2a1c48' : '#f7efe6'; context.fillRect(0, 0, W, H);
+            const cover = Math.max(W / background.naturalWidth, H / background.naturalHeight);
+            context.globalAlpha = superExtra ? 0.75 : 0.5;
+            context.drawImage(background, 0, 90, background.naturalWidth, background.naturalHeight - 160, 0, 0, W, H);
+            context.globalAlpha = 1;
+            context.fillStyle = superExtra ? 'rgba(40, 10, 80, 0.25)' : (failed ? 'rgba(120, 160, 255, 0.16)' : 'rgba(255, 170, 150, 0.2)'); context.fillRect(0, 0, W, H);
+            psWave(context, superExtra ? ['#7c3cff', '#b04cff', '#e070ff'] : failed ? ['#5b86e0', '#8fb0f2', '#c2d6ff'] : ['#ffd27a', '#ffb050', '#f58a35'], H - 116, W, H, 12, 2.4);
+
+            // CARDNAME: date and player
+            psRounded(context, 12, 30, 506, 70, 14); context.fillStyle = '#fff'; context.fill();
+            context.lineWidth = 6; context.strokeStyle = '#f39bb4'; context.stroke();
+            psRounded(context, 8, 26, 514, 78, 17); context.lineWidth = 2.5; context.strokeStyle = '#5b63c4'; context.stroke();
+            psText(context, 'CARDNAME', 28, 28, 21, '#1f3b7c', { stroke: '#fff', strokeWidth: 7, italic: true });
+            const played = new Date(Number(result.playedAt || 0) * 1000);
+            const pad = (n) => String(n).padStart(2, '0');
+            const dateText = Number.isNaN(played.getTime()) ? '-' : `${played.getFullYear()}/${pad(played.getMonth() + 1)}/${pad(played.getDate())} ${pad(played.getHours())}:${pad(played.getMinutes())}:${pad(played.getSeconds())}`;
+            psText(context, dateText, 30, 67, 29, '#20263f', { weight: 400, font: PS_GOTHIC, thicken: 1.6 });
+            psText(context, result.playerName || '-', 356, 67, 32, '#20263f', { weight: 400, font: PS_GOTHIC, maxWidth: 152, spacing: '3px', thicken: 1.6 });
+
+            // clear word, letter by letter, across the top right
+            const word = PS_WORDS[medal.kind];
+            const letterNumbers = medal.kind === 'clear' || medal.kind === 'easy' ? [...word.letters, 11] : word.letters;
+            const shadowNumbers = word.shadow ? word.shadow : letterNumbers;
+            const letters = await Promise.all(letterNumbers.map((n) => (n ? psPart(`${word.prefix}${String(n).padStart(2, '0')}`) : Promise.resolve(null))));
+            const shadows = await Promise.all(shadowNumbers.map((n) => (n ? psPart(`${word.prefix}_sh${String(n).padStart(2, '0')}`) : Promise.resolve(null))));
+            // letters are placed by their visible width (the pictures have empty margins), slightly overlapping
+            const letterHeight = 104, left = 552, right = 1180;
+            const scale = letterHeight / Math.max(...letters.map((image) => (image ? image.naturalHeight : 0)), 1);
+            const glyphBoxes = letters.map((image) => (image ? psOpaque(image) : null));
+            const space = 24, overlap = 2;
+            const widths = glyphBoxes.map((box) => (box ? (box.right - box.left) * scale - overlap : space));
+            const total = widths.reduce((sum, width) => sum + width, 0) + overlap;
+            const fit = Math.min(1, (right - left) / total);
+            let lx = right - total * fit;
+            letters.forEach((image, index) => {
+              const box = glyphBoxes[index];
+              if (image && box) {
+                const width = image.naturalWidth * scale * fit, height = image.naturalHeight * scale * fit;
+                const x = lx - box.left * scale * fit;
+                if (shadows[index]) context.drawImage(shadows[index], x + 4, 2 + 5, width, height);
+                context.drawImage(image, x, 2, width, height);
+              }
+              lx += widths[index] * fit;
+            });
+
+            // character in its panel, over a close up of the play background
+            const panel = { x: 12, y: 112, w: 506, h: 652 };
+            context.save(); psRounded(context, panel.x, panel.y, panel.w, panel.h, 12); context.clip();
+            context.fillStyle = '#efe8e2'; context.fillRect(panel.x, panel.y, panel.w, panel.h);
+            context.globalAlpha = 0.85;
+            psSlice(context, background, 1150, 80, 560, 720, panel.x - 20, panel.y - 10, panel.w + 40, panel.h + 20);
+            context.globalAlpha = 1;
+            const art = result.characterImage ? await psImage(result.characterImage.replace(/^playshare\//, '')) : null;
+            if (art) {
+              const artScale = Math.min((panel.w - 16) / art.naturalWidth, (panel.h - 24) / art.naturalHeight);
+              context.drawImage(art, panel.x + (panel.w - art.naturalWidth * artScale) / 2, panel.y + panel.h - art.naturalHeight * artScale, art.naturalWidth * artScale, art.naturalHeight * artScale);
+            } else {
+              psText(context, character ? character.name : `CHARACTER ${result.characterId}`, panel.x + panel.w / 2, panel.y + panel.h / 2, 32, '#5d4b8c', { align: 'center', maxWidth: panel.w - 40 });
+            }
+            context.restore();
+            psRounded(context, panel.x, panel.y, panel.w, panel.h, 12); context.lineWidth = 7; context.strokeStyle = superExtra ? '#c59bff' : failed ? '#8ab4f0' : '#8edc85'; context.stroke();
+
+            // song banner: difficulty band (name, level) over the game's banner picture
+            const music = musicCatalog.find((entry) => Number(entry.id) === Number(result.music));
+            const frame = { x: 532, y: 100, w: 512, h: 162 };
+            psRounded(context, frame.x, frame.y, frame.w, frame.h, 10); context.fillStyle = '#0d2350'; context.fill();
+            context.save(); psRounded(context, frame.x, frame.y, frame.w, frame.h, 10); context.clip();
+            const band = context.createLinearGradient(0, frame.y, 0, frame.y + 42); band.addColorStop(0, sheet.band[0]); band.addColorStop(1, sheet.band[1]);
+            context.fillStyle = band; context.fillRect(frame.x, frame.y, frame.w, 42);
+            context.beginPath(); context.moveTo(frame.x + frame.w * 0.45, frame.y + 42);
+            for (let x = frame.w * 0.45; x <= frame.w; x += 6) context.lineTo(frame.x + x, frame.y + 30 + Math.sin(x / frame.w * Math.PI * 2.2) * 7);
+            context.lineTo(frame.x + frame.w, frame.y + 42); context.closePath(); context.fillStyle = sheet.wave; context.fill();
+            const banner = result.bannerImage ? await psImage(result.bannerImage.replace(/^playshare\//, '')) : null;
+            const inner = { x: frame.x + 6, y: frame.y + 42, w: frame.w - 12, h: frame.h - 48 };
+            if (banner) {
+              context.drawImage(banner, inner.x, inner.y, inner.w, inner.h);
+            } else {
+              const clean = (s) => String(s || '').replace(/\[\/?c[^\]]*\]/g, '');
+              psText(context, music ? clean(music.genre) : `MUSIC ${result.music}`, inner.x + inner.w / 2, inner.y + 40, 32, '#fff', { align: 'center', maxWidth: inner.w - 20, stroke: '#0b1a3a' });
+              psText(context, music ? clean(music.title) : '', inner.x + inner.w / 2, inner.y + 84, 24, '#ffe58a', { align: 'center', maxWidth: inner.w - 20, weight: 700 });
+            }
+            context.restore();
+            psRounded(context, frame.x, frame.y, frame.w, frame.h, 10); context.lineWidth = 5; context.strokeStyle = sheet.border; context.stroke();
+            psText(context, sheet.name, frame.x + 14, frame.y + 22, 27, sheet.text, { italic: true, stroke: '#fff', strokeWidth: 5 });
+            const level = music && Array.isArray(music.levels) ? Number(music.levels[Number(result.sheet)]) : 0;
+            if (level > 0) {
+              psText(context, 'Lv.', frame.x + frame.w - 54, frame.y + 25, 17, sheet.text, { align: 'right', italic: true, stroke: '#fff', strokeWidth: 4 });
+              psText(context, String(level), frame.x + frame.w - 12, frame.y + 22, 27, sheet.text, { align: 'right', italic: true, stroke: '#fff', strokeWidth: 5 });
+            }
+
+            // rank in a round badge
+            const bx = 1118, by = 182;
+            context.beginPath(); context.arc(bx, by, 64, 0, Math.PI * 2); context.fillStyle = '#1d2a55'; context.fill();
+            const glow = context.createRadialGradient(bx, by, 6, bx, by, 57); glow.addColorStop(0, '#ffe2a0'); glow.addColorStop(0.6, '#ffa040'); glow.addColorStop(1, '#e8571c');
+            context.beginPath(); context.arc(bx, by, 57, 0, Math.PI * 2); context.fillStyle = glow; context.fill();
+            const ring = await psPart('bgfl_parts0');
+            if (ring) { context.globalAlpha = 0.85; context.drawImage(ring, bx - 56, by - 57, 112, 114); context.globalAlpha = 1; }
+            const rank = PS_RANKS[Number(result.clearRank) || 0];
+            if (rank) psDraw(context, await psPart(`rank_big_${rank}`), bx, by - 50, 0.52, 'center');
+
+            // groove gauge: 24 cells, the last 7 the clear zone
+            const gauge = { x: 535, y: 270, w: 642, h: 72 };
+            psRounded(context, gauge.x, gauge.y, gauge.w, gauge.h, 9);
+            const gaugeFill = context.createLinearGradient(0, gauge.y, 0, gauge.y + gauge.h);
+            if (failed) { gaugeFill.addColorStop(0, '#5a8cf0'); gaugeFill.addColorStop(1, '#2f5ed0'); } else { gaugeFill.addColorStop(0, '#f6743a'); gaugeFill.addColorStop(1, '#e2421f'); }
+            context.fillStyle = gaugeFill; context.fill(); context.lineWidth = 4; context.strokeStyle = failed ? '#1a2f78' : '#7a1f14'; context.stroke();
+            psText(context, 'GROOVE GAUGE', gauge.x + 12, gauge.y + 12, 15, failed ? '#d8e6ff' : '#ffd8b0', { weight: 900, spacing: '1px' });
+            const filled = Math.max(0, Math.min(24, Math.round(Number(result.gauge || 0) / 1023 * 24)));
+            const [cellBlue, cellRed] = await Promise.all([psPart('grv_blue'), psPart('grv_red')]);
+            const cellW = 24, cellH = 44, cellStep = (gauge.w - 24) / 24;
+            for (let index = 0; index < 24; index++) {
+              const cx = gauge.x + 12 + index * cellStep + (cellStep - cellW) / 2, cy = gauge.y + 23;
+              const cell = index < filled ? (index < 17 ? cellBlue : cellRed) : null;
+              if (cell) context.drawImage(cell, cx, cy, cellW, cellH);
+              else { psRounded(context, cx + 1, cy + 1, cellW - 2, cellH - 2, 6); context.fillStyle = failed ? 'rgba(10, 30, 90, 0.55)' : 'rgba(110, 20, 10, 0.55)'; context.fill(); }
+            }
+
+            // score and judgements
+            const px = 532, py = 350, pw = 650, ph = 252;
+            psRounded(context, px, py, pw, ph, 10); context.fillStyle = '#10295c'; context.fill();
+            context.save(); psRounded(context, px, py, pw, ph, 10); context.clip();
+            context.beginPath(); context.moveTo(px, py + ph - 26); context.lineTo(px, py + 70);
+            for (let x = 0; x <= pw; x += 6) context.lineTo(px + x, py + 68 + Math.sin(x / pw * Math.PI * 3.2) * 6);
+            context.lineTo(px + pw, py + ph - 26); context.closePath(); context.fillStyle = '#7f9cc8'; context.fill();
+            context.beginPath(); context.moveTo(px, py + ph - 26); context.lineTo(px, py + 84);
+            for (let x = 0; x <= pw; x += 6) context.lineTo(px + x, py + 82 + Math.sin(x / pw * Math.PI * 2.4 + 1.2) * 6);
+            context.lineTo(px + pw, py + ph - 26); context.closePath(); context.fillStyle = '#eef0f4'; context.fill();
+            context.restore();
+            psRounded(context, px, py, pw, ph, 10); context.lineWidth = 4; context.strokeStyle = '#0a1c42'; context.stroke();
+            psDraw(context, await psPart('judge_txt_sc'), px + 80, py + 12, 1.28);
+            await psDigits(context, 'suji_sc_0', result.score || 0, px + pw - 48, py + 3, 0.7, 'right', 0.86);
+            if (result.newRecord && Number(result.score) > Number(result.previousBest)) {
+              psDraw(context, await psPart('txt_new00'), px + 36, py + 74, 1.08);
+              psText(context, `+${result.scoreDelta || 0}`, px + pw - 52, py + 94, 34, '#fff3a8', { align: 'right', italic: true, stroke: '#6a3207', strokeWidth: 7 });
+            }
+            // the label picture holds COOL / GREAT / GOOD / BAD / COMBO one above the other
+            const labels = await psPart('judge_txt1');
+            const labelScale = 0.74, rowStep = 36, rowTop = py + 118;
+            const label = (row, x, y) => {
+              if (!labels) return;
+              const sliceHeight = labels.naturalHeight / 5;
+              context.drawImage(labels, 0, row * sliceHeight, labels.naturalWidth, sliceHeight, x, y, labels.naturalWidth * labelScale, sliceHeight * labelScale);
+            };
+            for (const [index, value] of [result.cool, result.great, result.good].entries()) {
+              label(index, px + 36, rowTop + index * rowStep);
+              await psDigits(context, 'suji_c0', value || 0, px + 296, rowTop + 1 + index * rowStep, 0.76, 'right', 0.88);
+            }
+            label(3, px + 350, rowTop + rowStep * 0.7); await psDigits(context, 'suji_c0', result.bad || 0, px + pw - 22, rowTop + 1 + rowStep * 0.7, 0.76, 'right', 0.88);
+            label(4, px + 350, rowTop + rowStep * 1.7); await psDigits(context, 'suji_c0', result.combo || 0, px + pw - 22, rowTop + 1 + rowStep * 1.7, 0.76, 'right', 0.88);
+            psText(context, `TIMING    FAST ${String(result.fast || 0).padStart(4, '0')}    SLOW ${String(result.slow || 0).padStart(4, '0')}`, px + pw / 2, py + ph - 12, 24, '#eef3ff', { align: 'center', weight: 400, font: PS_GOTHIC, spacing: '2px', thicken: 1.4 });
+
+            // options: the result screen boxes, a value text or the value's icon in each
+            const o = result.options || {};
+            const onOff = (on, value) => (Number(on) ? String(value ?? 'ON') : 'OFF');
+            const boxes = [
+              ['base_op_hisp', { text: Number(o.hispeed || 0) ? (Number(o.hispeed) / 10).toFixed(1) : '-' }],
+              ['base_op_juad', { text: String(Number(o.judge_ad || 0)) }],
+              ['base_op_pop', { icon: `icon_po${Number(o.popkun || 0)}` }],
+              ['base_op_gauge', { icon: `icon_ga${Number(o.gauge_type ?? result.gaugeType ?? 0)}` }],
+              ['base_op_hid', { text: onOff(o.hidden, Number(o.hidden_rate) >= 0 ? o.hidden_rate : 'ON') }],
+              ['base_op_sud', { text: onOff(o.sudden, Number(o.sudden_rate) >= 0 ? o.sudden_rate : 'ON') }],
+              ['base_op_gse', { icon: `icon_se${Number(o.guide_se || 0)}` }],
+              ['base_op_long', { icon: `icon_lo${Number(o.long_pop ?? 1) ? 0 : 1}` }],
+              null,
+              ['base_op_jud', { icon: `icon_j${Number(o.judge ?? 1)}` }],
+              ['base_op_ran', { icon: `icon_ra${Number(o.randmir || 0)}` }],
+              ['base_op_lift', { text: onOff(o.lift, o.lift_rate ?? 'ON') }],
+              ['base_op_roof', { text: Number(o.roof) ? String(o.roof) : 'OFF' }],
+              ['base_op_gvol', { text: String(o.guide_se_vol ?? 3) }],
+            ];
+            const boxScale = 0.84, boxStep = (pw - 92 * boxScale) / 6;
+            for (const [index, box] of boxes.entries()) {
+              if (!box) continue;
+              const [name, value] = box;
+              const x = px + (index % 7) * boxStep, y = 614 + Math.floor(index / 7) * 86;
+              psDraw(context, await psPart(name), x, y, boxScale);
+              const cx = x + 46 * boxScale;
+              if (value.icon) psDraw(context, await psPart(value.icon), cx, y + 26 * boxScale, boxScale * 0.98, 'center');
+              else psText(context, value.text, cx, y + 40 * boxScale, 17, '#1c2b66', { align: 'center', maxWidth: 70, weight: 900 });
+            }
+            return true;
+          };
+          const downloadCanvas = (canvas, result) => canvas.toBlob((blob) => {
+            if (!blob) return; const link = document.createElement('a'); const url = URL.createObjectURL(blob);
+            const date = new Date(Number(result.playedAt || 0) * 1000).toISOString().replace(/[:.]/g, '-');
+            link.href = url; link.download = `popn-play-share-${date}-music-${result.music}-${sheetNames[result.sheet] || result.sheet}.png`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+          }, 'image/png');
+          // the gallery: a page at a time, newest first
+          const pager = document.getElementById('popn-share-pages');
+          const count = document.getElementById('popn-share-count');
+          const PER_PAGE = 6;
+          let page = 1, musicCatalog = [], characterCatalog = [];
+          const pageButton = (label, target, current, disabled) => {
+            const item = document.createElement('li');
+            const link = document.createElement('a');
+            link.className = 'pagination-link' + (current ? ' is-current' : '');
+            link.textContent = label;
+            if (disabled) link.setAttribute('disabled', ''); else link.addEventListener('click', () => showPage(target));
+            item.appendChild(link);
+            return item;
+          };
+          const renderPager = (data) => {
+            pager.innerHTML = '';
+            count.textContent = data.total + (data.total === 1 ? ' card' : ' cards');
+            if (data.pages <= 1) return;
+            const list = document.createElement('ul'); list.className = 'pagination-list';
+            const numbers = [...new Set([1, data.pages, data.page - 2, data.page - 1, data.page, data.page + 1, data.page + 2])].filter((n) => n >= 1 && n <= data.pages).sort((a, b) => a - b);
+            numbers.forEach((n, index) => {
+              if (index && n - numbers[index - 1] > 1) { const gap = document.createElement('li'); gap.innerHTML = '<span class="pagination-ellipsis">&hellip;</span>'; list.appendChild(gap); }
+              list.appendChild(pageButton(String(n), n, n === data.page, false));
+            });
+            const previous = document.createElement('a'); previous.className = 'pagination-previous'; previous.textContent = 'Previous';
+            const next = document.createElement('a'); next.className = 'pagination-next'; next.textContent = 'Next';
+            if (data.page <= 1) previous.setAttribute('disabled', ''); else previous.addEventListener('click', () => showPage(data.page - 1));
+            if (data.page >= data.pages) next.setAttribute('disabled', ''); else next.addEventListener('click', () => showPage(data.page + 1));
+            pager.append(previous, next, list);
+          };
+          // a page drawn while an earlier one is still drawing stops the earlier one (cards are drawn one by one)
+          let shown = 0;
+          const showPage = async (wanted) => {
+            const mine = ++shown;
+            const response = await emit('getPnmPlayShares', { refid: '#{refid}', page: wanted, perPage: PER_PAGE });
+            if (mine !== shown) return;
+            const data = response && response.data !== undefined ? response.data : response;
+            gallery.innerHTML = '';
+            if (!data || !Array.isArray(data.items) || !data.total) {
+              pager.innerHTML = ''; count.textContent = '';
+              empty.hidden = false; empty.textContent = 'No PLAY SHARE results yet.';
+              return;
+            }
+            empty.hidden = true;
+            page = data.page;
+            renderPager(data);
+            for (const result of data.items) {
+              const character = characterCatalog.find((entry) => Number(entry.id) === Number(result.characterId));
+              const item = document.createElement('article'); item.className = 'popn-share-item';
+              const canvas = document.createElement('canvas');
+              item.append(canvas);
+              gallery.append(item);
+              // the game style card needs the pictures Asset Update prepared (result.parts)
+              const drawn = result.parts ? await drawGameCard(canvas, result, musicCatalog, character).catch(() => false) : false;
+              if (mine !== shown) return;
+              if (!drawn) await drawCard(canvas, result, musicCatalog, character);
+              if (mine !== shown) return;
+              const actions = document.createElement('div'); actions.className = 'popn-share-actions';
+              const date = document.createElement('span'); date.className = 'popn-share-date'; date.textContent = new Date(Number(result.sharedAt || result.preparedAt || 0)).toLocaleString('ko-KR');
+              const buttons = document.createElement('div'); buttons.className = 'buttons';
+              const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'button is-danger is-light is-small'; remove.textContent = 'Delete';
+              remove.addEventListener('click', async () => {
+                if (!confirm('Delete this PLAY SHARE result? This cannot be undone.')) return;
+                remove.disabled = true;
+                const answer = await emit('deletePnmPlayShare', { refid: '#{refid}', id: result.id }).catch(() => null);
+                remove.disabled = false;
+                const done = answer && answer.data !== undefined ? answer.data : answer;
+                if (done && done.ok) showPage(page); else alert('Could not delete it.');
+              });
+              const download = document.createElement('button'); download.type = 'button'; download.className = 'button is-primary is-small'; download.textContent = 'Download PNG';
+              download.addEventListener('click', () => downloadCanvas(canvas, result));
+              buttons.append(remove, download);
+              actions.append(date, buttons); item.append(actions);
+            }
+          };
+          Promise.all([
+            fetch('static/asset/catalog/music.json').then((response) => response.ok ? response.json() : []).catch(() => []),
+            fetch('static/asset/catalog/character.json').then((response) => response.ok ? response.json() : []).catch(() => []),
+          ]).then(([music, characters]) => {
+            musicCatalog = music; characterCatalog = characters;
+            return showPage(1);
+          }).catch((error) => { empty.hidden = false; empty.textContent = `Could not load PLAY SHARE: ${error.message || error}`; });
+        })();

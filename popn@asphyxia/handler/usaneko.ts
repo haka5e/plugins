@@ -1,13 +1,19 @@
+// BigInt, declared here because the developer mode (--dev) type-checks plugins against an older library.
+declare const BigInt: any;
 import { AchievementsUsaneko } from "../models/achievements";
 import { ExtraData, Phase } from "../models/common";
 import * as utils from "./utils";
+import * as stats from "./stats";
+import * as courseRank from "./course";
+import * as playOptions from "./options";
+import * as playShare from "./playshare";
 
 export const setRoutes = () => {
     R.Route(`info24.common`, getInfo);
     R.Route(`info.common`, getInfo);
     R.Route(`player24.new`, newPlayer);
     R.Route(`player.new`, newPlayer);
-    R.Route(`player24.conversion`, conversion);
+    R.Route(`player24.conversion`, courseRank.conversion(getVersion, conversion));
     R.Route(`player.conversion`, conversion);
     R.Route(`player24.read`, read);
     R.Route(`player.read`, read);
@@ -27,6 +33,10 @@ export const setRoutes = () => {
     R.Route(`player.friend`, friend);
     R.Route(`player24.logout`, logout);
     R.Route(`player.logout`, logout);
+    R.Route(`player24.write_course`, courseRank.handler(getVersion, true, true));
+    R.Route(`player.write_course`, courseRank.handler(getVersion, true, true));
+    R.Route(`player24.update_ranking`, courseRank.handler(getVersion, false, true));
+    R.Route(`player.update_ranking`, courseRank.handler(getVersion, false, true));
 }
 
 const logout = async (_req: EamuseInfo, _data: any, send: EamuseSend): Promise<any> => {
@@ -40,6 +50,10 @@ const normalizeV28Tutorial = (tutorial: number): number => {
     return state <= 2 ? Math.floor(tutorial / 100) * 100 + 8 : tutorial;
 };
 
+// Jam&Fizz and High Cheers keep the behaviour they were tested with on real cabinets; the
+// corrections taken from the bemaniutils comparison apply to usaneko..UniLab (v24-v27) only.
+const isModern = (version: string): boolean => version == 'v28' || version == 'v29';
+
 // Daily counters use JST regardless of the host timezone.
 const getGameDay = (): string => new Date(Date.now() + 9 * 60 * 60 * 1000)
     .toISOString().slice(0, 10);
@@ -47,7 +61,7 @@ const getGameDay = (): string => new Date(Date.now() + 9 * 60 * 60 * 1000)
 /**
  * Return current state of the game (phase, good prices, etc...)
  */
-const getInfoCommon = (req: EamuseInfo) => {
+const getInfoCommon = async (req: EamuseInfo) => {
     const result: any = {
         phase: [],
         choco: [],
@@ -109,21 +123,41 @@ const getInfoCommon = (req: EamuseInfo) => {
         }
     }
 
-    // TODO : Course ranking
-    // TODO : Most popular characters
-    // TODO : Most popular music
+    // Course ranking: needs the official ranking courses (which songs, which weeks); not sent
+
+    // Most used characters and most played songs, over every card of this server
+    if (!isModern(version)) {
+        result.popular = (await stats.popularChara(version, 20)).map((chara, i) => ({
+            rank: K.ITEM('s16', i + 1),
+            chara_num: K.ITEM('s16', chara),
+        }));
+        result.popular_music = (await stats.hitChart(version, 500, GAME_MAX_MUSIC_ID[version])).map(music => ({
+            music_num: K.ITEM('s16', music),
+        }));
+    }
+    if (version == 'v29') {
+        // the "popular" category of the character select (popn.dll 0x50280); every field is required
+        result.popular = (await stats.popularChara(version, 20)).map((chara, i) => ({
+            rank: K.ITEM('s16', i + 1),
+            chara_num: K.ITEM('s16', chara),
+        }));
+        // songs the game keeps locked unless the server lists them (music flag 0x20000, popn.dll 0x94210)
+        if (U.GetConfig("enable_force_unlock")) {
+            result.license_music = K.ARRAY('s16', LICENSE_MUSIC_V29);
+        }
+    }
 
     return result;
 }
 
 const getInfo = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> => {
-    return send.object(getInfoCommon(req));
+    return send.object(await getInfoCommon(req));
 }
 
 const start = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> => {
     const result = {
         play_id: K.ITEM('s32', 1),
-        ...getInfoCommon(req),
+        ...(await getInfoCommon(req)),
     };
     await send.object(result);
 };
@@ -139,9 +173,11 @@ const newPlayer = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<
     const version = getVersion(req);
 
     if (version == 'v29') {
-        const params = await utils.readParams(refid, version);
-        params.params.m39_profile_initialized = true;
-        await utils.writeParams(refid, version, params);
+        await utils.withLock(refid, async () => {
+            const params = await utils.readParams(refid, version);
+            params.params.m39_profile_initialized = true;
+            await utils.writeParams(refid, version, params);
+        });
     }
 
     send.object(await getProfile(refid, version, name, isOmniRequest(req)));
@@ -156,27 +192,64 @@ const newPlayer = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<
 const getConversionPreview = async (refid: string, sourceVersion: string, omni: boolean) => {
     const profile = await utils.readProfile(refid);
     const params = await utils.readParams(refid, sourceVersion);
+    // the migration screen shows how many charts have each medal (popn.dll 0x2c4a80: medal_cnt, clear_type 0-12)
+    const medals: { [clearType: number]: number } = {};
+    for (const score of Object.values((await utils.readScores(refid, sourceVersion, true)).scores) as any[]) {
+        const clearType = CLEAR_TYPE_OF[score.clear_type] || 0;
+        if (clearType > 0) medals[clearType] = (medals[clearType] || 0) + 1;
+    }
     return {
         name: K.ITEM('str', profile.name),
         chara: K.ITEM('s16', Number(params.params.chara ?? -1)),
         con_type: K.ITEM('s8', 0),
         result: K.ITEM('s8', 1),
+        medal_cnt: Object.keys(medals).map(Number).sort((a, b) => a - b).map(clearType => ({
+            clear_type: K.ITEM('s8', clearType),
+            cnt: K.ITEM('s16', Math.min(medals[clearType], 32767)),
+        })),
         music: await getScores(refid, sourceVersion, false, true, omni),
     };
+};
+
+/**
+ * Whether a card already played this version: saved scores or saved progress.
+ * Params alone do not count, the WebUI writes them (decorations) before the first play.
+ */
+const hasPlayed = async (refid: string, version: string): Promise<boolean> => {
+    const scores = await DB.FindOne<any>(refid, { collection: 'scores', version });
+    if (scores && Object.keys(scores.scores || {}).length > 0) return true;
+    return !!(await DB.FindOne<any>(refid, { collection: 'achievements', version }));
 };
 
 // Version-specific menu positions are intentionally excluded.
 const V29_CONVERSION_FIELDS = [
     'tutorial', 'read_news', 'nice', 'favorite_chara', 'use_navi',
-    'power_point', 'player_point', 'power_point_list',
+    // power_point / power_point_list (pop'n class) are not carried: High Cheers resets the pop'n class of Jam&Fizz
+    // and counts it its own way (official guide, "new features: pop'n class")
+    'player_point',
     'hispeed', 'popkun', 'hidden', 'hidden_rate', 'sudden', 'sudden_rate',
-    'randmir', 'gauge_type', 'ojama_0', 'ojama_1', 'forever_0', 'forever_1',
+    'randmir', 'gauge_type',
     'full_setting', 'guide_se', 'guide_se_vol', 'lift', 'lift_rate',
 ];
 
+/**
+ * The obstruction options (net battle "ojama", see options.ts OJAMA_NAMES). High Cheers takes them only from
+ * its own saved data: the other options carried over from Jam&Fizz apply, these do not.
+ */
+const OJAMA_OPTIONS = ['ojama_0', 'ojama_1', 'forever_0', 'forever_1'];
+
+/** `options` with the obstruction options replaced by the ones of the High Cheers record (`own`), if any. */
+const withOwnOjama = (options: { [name: string]: number }, own?: { [name: string]: number }) => {
+    const out = { ...options };
+    for (const name of OJAMA_OPTIONS) {
+        if (own && own[name] !== undefined) out[name] = own[name]; else delete out[name];
+    }
+    return out;
+};
+
 const normalizeConvertedV29Params = (params: any, sourceParams?: any) => {
     params.mode = 0;
-    params.music = 0;
+    params.music = -1;   // no song chosen yet in High Cheers (see EXTRA_DATA_V29)
     params.sheet = 0;
     params.category = 0;
     params.sub_category = 0;
@@ -211,20 +284,29 @@ const conversion = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
         return send.object({ result: K.ITEM('s8', 2) });
     }
 
+    // one save at a time per card, with the WebUI pages (utils.withLock)
+    await utils.withLock(refid, async () => {
     const sourceParams = await utils.readParams(refid, sourceVersion);
     const targetParams = await utils.readParams(refid, version);
+    // a card that already has High Cheers progress keeps it: Jam&Fizz only fills what is missing
+    const keepTarget = targetParams.params.m39_profile_initialized === true || await hasPlayed(refid, version);
+    // options set on the WebUI before the first High Cheers play were chosen for High Cheers: Jam&Fizz's do not replace them
+    const presetOptions = keepTarget ? {} : _.pick(targetParams.params, playOptions.OPTION_FIELDS.map((field) => field.name));
     for (const field of V29_CONVERSION_FIELDS) {
-        if (sourceParams.params[field] !== undefined) {
+        if (sourceParams.params[field] !== undefined && (!keepTarget || targetParams.params[field] === undefined)) {
             targetParams.params[field] = _.cloneDeep(sourceParams.params[field]);
         }
     }
     const requestedChara = $(data).number('chara', Number(sourceParams.params.chara ?? 0));
-    targetParams.params.chara = requestedChara;
+    if (!keepTarget || targetParams.params.chara === undefined || targetParams.params.chara < 0) {
+        targetParams.params.chara = requestedChara;
+    }
     targetParams.params.favorite_chara = (targetParams.params.favorite_chara || [])
         .slice(0, 100).concat(Array(100).fill(-1)).slice(0, 100);
     targetParams.params.power_point_list = (targetParams.params.power_point_list || [])
         .slice(0, 20).concat(Array(20).fill(-1)).slice(0, 20);
-    normalizeConvertedV29Params(targetParams.params, sourceParams.params);
+    if (!keepTarget) normalizeConvertedV29Params(targetParams.params, sourceParams.params);
+    Object.assign(targetParams.params, presetOptions);
 
     const sourceScores = await utils.readScores(refid, sourceVersion, true);
     targetParams.params.m39_converted_play_cnt = Object.values(sourceScores.scores)
@@ -238,9 +320,16 @@ const conversion = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
     const targetAchievements = <AchievementsUsaneko>await utils.readAchievements(
         refid, version, createDefaultAchievements(version)
     );
-    targetAchievements.items = _.cloneDeep(sourceAchievements.items || {});
-    targetAchievements.charas = _.cloneDeep(sourceAchievements.charas || {});
-    targetAchievements.stamps = _.cloneDeep(sourceAchievements.stamps || {});
+    if (keepTarget) {
+        targetAchievements.items = { ..._.cloneDeep(sourceAchievements.items || {}), ...(targetAchievements.items || {}) };
+        targetAchievements.charas = _.mergeWith({}, sourceAchievements.charas || {}, targetAchievements.charas || {},
+            (a: any, b: any) => Math.max(Number(a) || 0, Number(b) || 0));
+        targetAchievements.stamps = { ..._.cloneDeep(sourceAchievements.stamps || {}), ...(targetAchievements.stamps || {}) };
+    } else {
+        targetAchievements.items = _.cloneDeep(sourceAchievements.items || {});
+        targetAchievements.charas = _.cloneDeep(sourceAchievements.charas || {});
+        targetAchievements.stamps = _.cloneDeep(sourceAchievements.stamps || {});
+    }
 
     for (const item of getNodesAsArray(data, 'item')) {
         const type = $(item).number('type');
@@ -249,6 +338,7 @@ const conversion = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
     }
     await utils.writeAchievements(refid, version, targetAchievements);
     await utils.writeParams(refid, version, targetParams);
+    });
 
     send.object(await getProfile(refid, version, name, isOmniRequest(req)));
 };
@@ -264,6 +354,7 @@ const read = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> 
     if (version == 'v29') {
         const targetParams = await utils.readParams(refid, version);
         if (targetParams.params.m39_profile_initialized !== true &&
+            !await hasPlayed(refid, version) &&
             await utils.hasVersionData(refid, 'v28')) {
             return send.object(await getConversionPreview(refid, 'v28', isOmniRequest(req)));
         }
@@ -292,13 +383,16 @@ const buy = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> =
     if (lumina >= price) {
         const version = getVersion(req);
 
-        const params = await utils.readParams(refid, version);
-        params.params.player_point = lumina - price;
-        await utils.writeParams(refid, version, params);
+        await utils.withLock(refid, async () => {
+            const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, createDefaultAchievements(version));
+            if (!achievements.items) achievements.items = {};
+            achievements.items[`${type}:${id}`] = param;
+            await utils.writeAchievements(refid, version, achievements);
 
-        const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, createDefaultAchievements(version));
-        achievements.items[`${type}:${id}`] = param;
-        await utils.writeAchievements(refid, version, achievements);
+            const params = await utils.readParams(refid, version);
+            params.params.player_point = lumina - price;
+            await utils.writeParams(refid, version, params);
+        });
     }
     send.success();
 };
@@ -311,8 +405,95 @@ const readScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<
     const version = getVersion(req);
     if (!refid) return send.deny();
 
-    // VER BEST is current-version only.
-    send.object({ music: await getScores(refid, version, false, version == 'v29', isOmniRequest(req)) });
+    if (version == 'v29') {
+        return send.object({ music: await getHighCheersScores(refid, isOmniRequest(req)) });
+    }
+    send.object({ music: await getScores(refid, version, false, false, isOmniRequest(req)) });
+};
+
+const CLEAR_TYPE_OF = {
+    100: 1, 200: 2, 300: 3, 400: 4, 500: 5, 600: 6, 700: 7, 800: 8, 900: 9, 1000: 10, 1100: 11, 1200: 12,
+};
+
+/**
+ * High Cheers keeps two records per chart and reads both from read_score only (popn.dll 0xb4760):
+ *   score / clear_type / clear_rank / cnt   BEST: every version up to Jam&Fizz and High Cheers itself
+ *   score_ver / clear_type_ver             VER BEST: High Cheers only
+ * The game reads every music node into the same stack buffer without clearing it, so a node without
+ * score_ver / clear_type_ver keeps whatever the buffer held: always send both (0 = not played in this version).
+ * BEST follows the score sharing setting; without sharing it is High Cheers plus the converted Jam&Fizz records.
+ */
+const getHighCheersScores = async (refid: string, omni: boolean) => {
+    const version = 'v29';
+    const params = await utils.readParams(refid, version);
+    const own = await utils.readScores(refid, version, true);
+    let best = await utils.readScores(refid, version, false);
+    if (!U.GetConfig("enable_score_sharing") && params.params.m39_converted_from == 'v28') {
+        best = utils.mergeScoreDocuments(version, [await utils.readScores(refid, 'v28', true), own]);
+    }
+    const keys = _.uniq([...Object.keys(best.scores), ...Object.keys(own.scores)]);
+    const result = [];
+    for (const key of keys) {
+        const [music, sheet] = key.split(':').map(k => parseInt(k, 10));
+        if (isNaN(music) || isNaN(sheet) || music < 0) continue;
+        if (!omni && music > GAME_MAX_MUSIC_ID[version]) continue;
+        if (sheet < 0 || sheet > MAX_SHEET[version]) continue;
+        // charts 4-6 are High Cheers' own: the same numbers are other charts in older versions (Tune Street keeps
+        // its old-mode NORMAL / HYPER / EX there), so those come from High Cheers records only
+        if (sheet > 3 && !own.scores[key]) continue;
+        const b = sheet > 3 ? own.scores[key] : best.scores[key] || own.scores[key];
+        const v = own.scores[key];
+        const bestScore = Number(b.score) || 0;
+        const node: any = {
+            music_num: K.ITEM('s16', music),
+            sheet_num: K.ITEM('u8', sheet),
+            score: K.ITEM('s32', bestScore),
+            clear_type: K.ITEM('u8', CLEAR_TYPE_OF[b.clear_type] || 0),
+            clear_rank: K.ITEM('u8', b.clear_rank !== undefined && b.clear_rank !== null ? b.clear_rank : getRank(bestScore)),
+            cnt: K.ITEM('s16', Math.min(Number(b.cnt) || 0, 32767)),
+            score_ver: K.ITEM('s32', v ? Number(v.score) || 0 : 0),
+            clear_type_ver: K.ITEM('u8', v ? CLEAR_TYPE_OF[v.clear_type] || 0 : 0),
+        };
+        if (v) {
+            // details of the High Cheers record (the game does not read them; kept as before)
+            const opts = v.options || {};
+            Object.assign(node, {
+                cool: K.ITEM('s16', v.cool ?? 0),
+                great: K.ITEM('s16', v.great ?? 0),
+                good: K.ITEM('s16', v.good ?? 0),
+                bad: K.ITEM('s16', v.bad ?? 0),
+                combo: K.ITEM('s16', v.combo ?? 0),
+                highlight: K.ITEM('s16', v.highlight ?? 0),
+                gauge: K.ITEM('s16', v.gauge ?? 0),
+                gauge_type: K.ITEM('s8', v.gauge_type ?? 0),
+                slow: K.ITEM('s16', v.slow ?? 0),
+                fast: K.ITEM('s16', v.fast ?? 0),
+                ex_gauge_lv: K.ITEM('s8', v.ex_gauge_lv ?? -1),
+                hidden: K.ITEM('bool', opts.hidden ?? 0),
+                hidden_rate: K.ITEM('s16', opts.hidden_rate ?? -1),
+                sudden: K.ITEM('bool', opts.sudden ?? 0),
+                sudden_rate: K.ITEM('s16', opts.sudden_rate ?? -1),
+                hispeed: K.ITEM('s16', opts.hispeed ?? 10),
+                popkun: K.ITEM('u8', opts.popkun ?? 0),
+                randmir: K.ITEM('s8', opts.randmir ?? 0),
+                ojama_0: K.ITEM('u8', opts.ojama_0 ?? 0),
+                ojama_1: K.ITEM('u8', opts.ojama_1 ?? 0),
+                forever_0: K.ITEM('bool', opts.forever_0 ?? 0),
+                forever_1: K.ITEM('bool', opts.forever_1 ?? 0),
+                full_setting: K.ITEM('bool', opts.full_setting ?? 1),
+                guide_se: K.ITEM('s8', opts.guide_se ?? 0),
+                guide_se_vol: K.ITEM('u8', opts.guide_se_vol ?? 3),
+                lift: K.ITEM('bool', opts.lift ?? 0),
+                lift_rate: K.ITEM('s16', opts.lift_rate ?? 0),
+                judge_ad: K.ITEM('s8', opts.judge_ad ?? 0),
+                roof: K.ITEM('s16', opts.roof ?? 0),
+                long_pop: K.ITEM('s8', opts.long_pop ?? 1),
+                judge: K.ITEM('u8', opts.judge ?? 1),
+            });
+        }
+        result.push(node);
+    }
+    return result;
 };
 
 /**
@@ -330,13 +511,17 @@ const readOption = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
     const params = await utils.readParams(refid, version);
     const key = `${music}:${sheet}`;
     let options: { [name: string]: number } = {};
+    // Jam&Fizz per chart options of a converted card keep applying (the game does the same)
     if (version == 'v29' && params.params.m39_converted_from == 'v28') {
         const sourceScores = await utils.readScores(refid, 'v28', true);
         Object.assign(options, sourceScores.scores[key]?.options || {});
     }
     Object.assign(options, scores.scores[key]?.options || {});
+    if (version == 'v29') options = withOwnOjama(options, scores.scores[key]?.options);
+    // per chart, then the profile, then the server defaults (WebUI "option defaults"), then the built-in value
+    const defaults = version == 'v29' ? await playOptions.readDefaults() : {};
     const value = (name: string, fallback: number) =>
-        options[name] ?? params.params[name] ?? fallback;
+        options[name] ?? params.params[name] ?? defaults[name] ?? fallback;
 
     const option = {
         hispeed: K.ITEM('s16', value('hispeed', 10)),
@@ -362,7 +547,12 @@ const readOption = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
         judge: K.ITEM('u8', value('judge', version == 'v29' ? 1 : 0)),
     };
 
-    // Jam&Fizz nests these fields under option.
+    // Jam&Fizz and High Cheers read these fields from the <option> child (High Cheers: popn.dll 0xa66c0).
+    // High Cheers also gets them flat as before; the game ignores those.
+    if (version == 'v29') {
+        playOptions.noteGiven(refid, key, _.mapValues(option, (item: any) => Number(_.get(item, '@content[0]', _.get(item, '@content')))));
+        return send.object({ option, ...option });
+    }
     return send.object(version == 'v28' ? { option } : option);
 };
 
@@ -385,6 +575,8 @@ const getScores = async (
         const sourceScores = await utils.readScores(refid, conversionSource, true);
         scoresData = utils.mergeScoreDocuments(version, [sourceScores, scoresData]);
     }
+    // the merged records may carry options of an older version: High Cheers keeps only its own obstructions
+    const ownScores = version == 'v29' && !ownVersionOnly ? await utils.readScores(refid, version, true) : undefined;
     const result = [];
 
     for (const key in scoresData.scores) {
@@ -404,13 +596,18 @@ const getScores = async (
             900: 9,
             1000: 10,
             1100: 11,
-            1200: 12,
+            // LONG POP off clear: High Cheers only; the versions before it show it as their EASY clear
+            1200: version == 'v29' ? 12 : 4,
         }[score.clear_type] || 0;
 
         if (!omni && (music > GAME_MAX_MUSIC_ID[version])) {
             continue;
         }
-        if ([0, 1, 2, 3].indexOf(sheet) == -1) {
+        if (isNaN(sheet) || sheet < 0 || sheet > MAX_SHEET[version]) {
+            continue;
+        }
+        // charts 4-6: High Cheers' own records only (see getHighCheersScores)
+        if (sheet > 3 && version == 'v29' && !(ownScores || (ownVersionOnly ? scoresData : undefined))?.scores[key]) {
             continue;
         }
 
@@ -432,7 +629,9 @@ const getScores = async (
                 cnt: K.ITEM('s16', score.cnt),
             };
             if (version == 'v29') {
-                const opts = score.options || {};
+                const opts = version == 'v29'
+                    ? withOwnOjama(score.options || {}, (ownScores || scoresData).scores[key]?.options)
+                    : score.options || {};
                 Object.assign(musicData, {
                     cool: K.ITEM('s16', score.cool ?? 0),
                     great: K.ITEM('s16', score.great ?? 0),
@@ -512,7 +711,8 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
     const refid = $(data).str('ref_id');
     if (!refid) return send.deny();
 
-    const music = $(data).number('music_num');
+    const music = $(data).number('music_num', -1);
+    if (music < 0) return send.success();
     const sheet = $(data).number('sheet_num');
     const clear_type = {
         1: 100,
@@ -530,6 +730,8 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
     }[$(data).number('clear_type')];
     const score = $(data).number('score');
     const isOptionSave = $(data).bool('is_option_save');
+    // PLAY SHARE was pressed on this result (High Cheers; see handler/playshare.ts)
+    const isImageStore = $(data).bool('is_image_store');
     const options = {
         hispeed: $(data).number('hispeed'),
         popkun: $(data).number('popkun'),
@@ -580,17 +782,20 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
         my_graph: $(data).numbers('my_graph'),
     };
 
-    // Score details and saved chart options are independent.
-    const savedOptions = isOptionSave ? { options } : {};
-
     const key = `${music}:${sheet}`;
+    // one save at a time per card, with the WebUI option pages (utils.withLock)
+    await utils.withLock(refid, async () => {
+    // Score details and saved chart options are independent. A chart option changed on the WebUI after the game
+    // read it is kept over the game's unchanged copy (options.ts withWebEdits).
+    const savedOptions = isOptionSave ? { options: version == 'v29' ? playOptions.withWebEdits(refid, key, options) : options } : {};
 
     const scoresData = await utils.readScores(refid, version, true);
+    const previousBest = Number(scoresData.scores[key]?.score || 0);
     if (!scoresData.scores[key]) {
         scoresData.scores[key] = {
             score,
             cnt: 1,
-            clear_type,
+            clear_type: clear_type || 0,
             ...detail,
             ...savedOptions,
         };
@@ -600,13 +805,23 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
             ...scoresData.scores[key],
             score: Math.max(score, scoresData.scores[key].score),
             cnt: scoresData.scores[key].cnt + 1,
-            clear_type: Math.max(clear_type, scoresData.scores[key].clear_type || 0),
+            clear_type: utils.betterClear(clear_type || 0, scoresData.scores[key].clear_type || 0),
             ...(isNewBest ? detail : {}),
             ...savedOptions,
         };
     }
 
     await utils.writeScores(refid, version, scoresData);
+    await stats.recordMusic(refid, version, [music]);
+
+    if (version == 'v29') {
+        await playShare.recordResult(refid, music, sheet, clear_type, score, previousBest, options, detail, isImageStore);
+    }
+
+    if (version == 'v29' && getNodesAsArray(data, 'ex_info').some(e => _.isPlainObject(e))) {
+        const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, createDefaultAchievements(version));
+        if (saveExInfo(achievements, data)) await utils.writeAchievements(refid, version, achievements);
+    }
 
     // play_date is a cabinet UTC timestamp in seconds.
     if (version == 'v29') {
@@ -615,9 +830,10 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
         if (Number.isFinite(playDate) && playDate > Number(params.params.m39_last_played_at || 0)) {
             params.params.m39_last_played_at = playDate;
         }
-        if (isOptionSave) Object.assign(params.params, options);
+        if (isOptionSave) Object.assign(params.params, playOptions.withWebEdits(refid, 'profile', options));
         await utils.writeParams(refid, version, params);
     }
+    });
 
     send.success();
 };
@@ -631,13 +847,17 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
     const profile = await utils.readProfile(refid);
     const rivals = await utils.readRivals(refid);
     const params = await utils.readParams(refid, version);
+    const modern = isModern(version);
+    const play = stats.view(await stats.readStats(refid, version), 10);
 
     if (name && name.length > 0) {
         profile.name = name;
         await utils.writeProfile(refid, profile);
     }
 
-    let myBest = Array(10).fill(-1);
+    // 20 songs from usaneko on (bemaniutils); Jam&Fizz / High Cheers keep the 10 they were tested with
+    const myBestLength = modern ? 10 : 20;
+    let myBest = Array(myBestLength).fill(-1);
     const scores = await utils.readScores(refid, version, true);
     const conversionSource = version == 'v29' && params.params.m39_converted_from == 'v28'
         ? 'v28' : undefined;
@@ -679,7 +899,7 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
         const sortedPlayCount = new Map([...playCount.entries()].sort((a, b) => b[1] - a[1]));
         let i = 0;
         for (const value of sortedPlayCount.keys()) {
-            if (i >= 10) {
+            if (i >= myBestLength) {
                 break;
             }
             myBest[i] = value;
@@ -700,12 +920,14 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
             my_best: K.ARRAY('s16', myBest),
             active_fr_num: K.ITEM('u8', rivals.rivals.length),
 
-            total_play_cnt: K.ITEM('s16', totalPlayCount),
-            today_play_cnt: K.ITEM('s16', todayPlayCount),
-            consecutive_days: K.ITEM('s16', consecutiveDays),
-            total_days: K.ITEM('s16', totalDays),
-            interval_day: K.ITEM('s16', Number(params.params.m39_interval_day ?? -1)),
-            latest_music: K.ARRAY('s16', [-1, -1, -1, -1, -1]),
+            // Jam&Fizz / High Cheers: the counters those versions were tested with (see write()).
+            // usaneko..UniLab: the server's own play statistics (stats.ts).
+            total_play_cnt: K.ITEM('s16', Math.min(modern ? totalPlayCount : play.total, 32767)),
+            today_play_cnt: K.ITEM('s16', modern ? todayPlayCount : play.today),
+            consecutive_days: K.ITEM('s16', modern ? consecutiveDays : play.consecutive),
+            total_days: K.ITEM('s16', modern ? totalDays : play.totalDays),
+            interval_day: K.ITEM('s16', modern ? Number(params.params.m39_interval_day ?? -1) : play.interval),
+            latest_music: K.ARRAY('s16', modern ? [-1, -1, -1, -1, -1] : play.latest),
         },
         netvs: {
             record: K.ARRAY('s16', [0, 0, 0, 0, 0, 0]),
@@ -723,7 +945,8 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
             netvs_play_cnt: K.ITEM('u32', 0),
         },
         eaappli: {
-            relation: K.ITEM('s8', -1),
+            // 1 shows the PLAY SHARE button of the High Cheers result screen
+            relation: K.ITEM('s8', playShare.relation(version)),
         },
         custom_cate: {
             valid: K.ITEM('s8', 0),
@@ -734,7 +957,7 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
             friend_no: K.ITEM('s8', -1),
             score_flg: K.ITEM('s8', -1),
         },
-        // TODO: Navi data ??
+        // usaneko..UniLab: replaced below by the saved NAVI-kun data
         navi_data: {
             raisePoint: K.ARRAY('s32', [-1, -1, -1, -1, -1]),
             navi_param: {
@@ -753,7 +976,27 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
     };
 
     // Add version specific datas
-    utils.addExtraData(player, params, getExtraData(version));
+    const extraData = getExtraData(version);
+    if (version == 'v29') {
+        // options the card never saved get the server defaults set in the WebUI
+        const defaults = await playOptions.readDefaults();
+        for (const name of Object.keys(defaults)) {
+            if (extraData[name] && extraData[name].path == 'option') extraData[name].default = defaults[name];
+        }
+    }
+    utils.addExtraData(player, params, extraData);
+    if (version == 'v29') {
+        // a new credit: what the game now holds (WebUI changes from here on are put back over its copy, see options.ts)
+        playOptions.noteGiven(refid, 'profile', _.mapValues(_.omitBy(extraData, (meta) => meta.isArray),
+            (meta, name) => _.get(params, `params.${name}`, meta.default)));
+        // option_tuto: the game shows the option screen tutorial once (popn.dll 0xa5870) and never saves the flag
+        const tutorial = String(U.GetConfig('option_tutorial') || 'first');
+        const show = tutorial == 'always' || (tutorial == 'first' && !await hasPlayed(refid, version));
+        player.account.option_tuto = K.ITEM('bool', show ? 1 : 0);
+    }
+    if (!modern && _.get(params, 'params.tutorial') === undefined) {
+        player.account.tutorial = K.ITEM('s16', play.total > 1 ? 100 : 0);
+    }
 
     if (version == 'v28' && params.params.tutorial !== undefined) {
         player.account.tutorial = K.ITEM('s16', normalizeV28Tutorial(Number(params.params.tutorial)));
@@ -765,6 +1008,29 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
 
     const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, createDefaultAchievements(version));
 
+    // High Cheers: the net VS record the game saved (fixed values before)
+    if (version == 'v29' && params.params.m39_netvs) {
+        const saved = params.params.m39_netvs;
+        player.netvs.record = K.ARRAY('s16', fixedArray(saved.record, 6, 0));
+        player.netvs.ojama_condition = K.ARRAY('s8', fixedArray(saved.ojama_condition, 74, 0));
+        player.netvs.set_ojama = K.ARRAY('s8', fixedArray(saved.set_ojama, 3, 0));
+        player.netvs.set_recommend = K.ARRAY('s8', fixedArray(saved.set_recommend, 3, 1));
+        player.netvs.netvs_play_cnt = K.ITEM('u32', Number(saved.netvs_play_cnt) || 0);
+    }
+
+    // NAVI-kun: raise points and friendship per navi, as saved by write(). High Cheers reads navi_data too
+    // (popn.dll table 0x7d4798); it gets the saved values once the game saved some, the fixed ones before.
+    const savedNavi = _.isArray(_.get(params, 'params.navi_points')) || Object.keys(achievements.navi || {}).length > 0;
+    if (!modern || (version == 'v29' && savedNavi)) {
+        player.navi_data = {
+            raisePoint: K.ARRAY('s32', _.get(params, 'params.navi_points', [-1, -1, -1, -1, -1])),
+            navi_param: Object.keys(achievements.navi || {}).map(id => ({
+                navi_id: K.ITEM('u16', parseInt(id, 10)),
+                friendship: K.ITEM('s32', achievements.navi[id]),
+            })),
+        };
+    }
+
     const profileCharas = achievements.charas || {};
     for (const chara_id in profileCharas) {
         player.chara_param.push({
@@ -773,14 +1039,27 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
         });
     }
 
-    let profileStamps = achievements.stamps || {};
-    if (Object.entries(profileStamps).length == 0) {
-        profileStamps = { "0": 0 };
-    }
-    for (const stamp_id in profileStamps) {
+    if (modern) {
+        let profileStamps = achievements.stamps || {};
+        if (Object.entries(profileStamps).length == 0) {
+            profileStamps = { "0": 0 };
+        }
+        for (const stamp_id in profileStamps) {
+            player.stamp.push({
+                stamp_id: K.ITEM('s16', parseInt(stamp_id, 10)),
+                cnt: K.ITEM('s16', profileStamps[stamp_id]),
+            });
+        }
+    } else {
+        // stamp card: one node, the last one the game saved
+        let lastStamp = (achievements as any).stamp_last;
+        if (!lastStamp) {
+            const ids = Object.keys(achievements.stamps || {}).map(k => parseInt(k, 10)).filter(k => k > 0);
+            lastStamp = ids.length ? { id: Math.max(...ids), cnt: achievements.stamps[Math.max(...ids)] } : { id: 0, cnt: 0 };
+        }
         player.stamp.push({
-            stamp_id: K.ITEM('s16', parseInt(stamp_id, 10)),
-            cnt: K.ITEM('s16', profileStamps[stamp_id]),
+            stamp_id: K.ITEM('s16', lastStamp.id || 0),
+            cnt: K.ITEM('s16', lastStamp.cnt || 0),
         });
     }
 
@@ -799,6 +1078,8 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
     const profileCourses = achievements.courses || {};
     for (const course_id in profileCourses) {
         const course = profileCourses[course_id];
+        // older saves were keyed by course only: skipped once the same course and difficulty was saved again
+        if (course_id.indexOf(':') < 0 && profileCourses[`${course_id}:${course.sheet_num}`]) continue;
         player.course_data.push({
             course_id: K.ITEM('s16', parseInt(course_id, 10)),
             clear_type: K.ITEM('u8', course.clear_type),
@@ -806,6 +1087,23 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
             total_score: K.ITEM('s32', course.total_score),
             update_count: K.ITEM('s32', course.update_count),
             sheet_num: K.ITEM('u8', course.sheet_num),
+        });
+    }
+    // results the game reported with update_ranking that it did not keep itself
+    // (High Cheers sends update_ranking for its weekly ranking, which this server does not run: not shown as courses)
+    const seenCourses = new Set(Object.keys(profileCourses).map(k => `${parseInt(k, 10)}:${profileCourses[k].sheet_num}`));
+    const ranked = version == 'v29' ? {} : await courseRank.savedCourses(refid, version);
+    for (const key in ranked) {
+        const [cid, sheet] = key.split(':').map(Number);
+        if (isNaN(sheet) || seenCourses.has(`${cid}:${sheet}`)) continue;
+        const c = ranked[key];
+        player.course_data.push({
+            course_id: K.ITEM('s16', cid),
+            clear_type: K.ITEM('u8', c.clear_type || 0),
+            clear_rank: K.ITEM('u8', c.clear_rank || 0),
+            total_score: K.ITEM('s32', c.total_score || 0),
+            update_count: K.ITEM('s32', Math.max(1, c.play_cnt || 0)),
+            sheet_num: K.ITEM('u8', sheet),
         });
     }
 
@@ -825,6 +1123,8 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
         const keyData = key.split(':');
         const type = parseInt(keyData[0], 10);
         const id = parseInt(keyData[1], 10);
+        // already sent as forced unlocks (songs above the list, e.g. omnimix, are not forced: kept)
+        if (!modern && type == 0 && id <= GAME_MAX_MUSIC_ID[version] && U.GetConfig("enable_force_unlock")) continue;
 
         player.item.push({
             type: K.ITEM('u8', type),
@@ -847,52 +1147,29 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
         }
     }
 
-    // Usaneko
-    if (version == 'v24') {        
-        const date = new Date();
-        const currentDate = date.getFullYear() + '-' + date.getMonth() + '-' + date.getDate();
-
-        if (!params.params.mission_date) {
-            params.params.mission_date = currentDate;
-        }
-
-        // Daily missions
-        const missions = achievements.missions || { 1: {}, 2: {}, 3: {} };
-        let maxId = parseInt(_.max(Object.keys(missions)), 10);
-
-        for (const id in missions) {
-            const mission = missions[id];
-
-            if (currentDate != params.params.mission_date) {
-                // New day => Check completion
-                if(mission.mission_comp == 1) {
-                    // Mission completed => New mission
-                    _.max(Object.keys(missions)) + 1
-                    player.mission.push({
-                        mission_id: K.ITEM('u32', ++maxId),
-                        gauge_point: K.ITEM('u32', 0),
-                        mission_comp: K.ITEM('u32', 0),
-                    });
-                } else {
-                    // Mission not completed => Reset counter
-                    player.mission.push({
-                        mission_id: K.ITEM('u32', parseInt(id, 10)),
-                        gauge_point: K.ITEM('u32', 0),
-                        mission_comp: K.ITEM('u32', 0),
-                    });
-                }
-            } else {
-                player.mission.push({
-                    mission_id: K.ITEM('u32', parseInt(id, 10)),
-                    gauge_point: K.ITEM('u32', mission.gauge_point || 0),
-                    mission_comp: K.ITEM('u32', mission.mission_comp || 0),
-                });
-            }
-        }
+    if (!modern) {
+    // Daily missions: three a day (ids 1-228), their progress kept for that day
+    const day = new Date();
+    const dayKey = `${day.getFullYear()}-${day.getMonth() + 1}-${day.getDate()}`;
+    let daily = (achievements as any).daily_missions;
+    if (!daily || daily.date != dayKey) daily = { date: dayKey, list: {} };
+    while (Object.keys(daily.list).length < 3) {
+        const id = Math.floor(Math.random() * 228) + 1;
+        if (!daily.list[id]) daily.list[id] = { points: 0, complete: 0 };
+    }
+    (achievements as any).daily_missions = daily;
+    await utils.writeAchievements(refid, version, achievements);
+    for (const id of Object.keys(daily.list).slice(0, 3)) {
+        player.mission.push({
+            mission_id: K.ITEM('u32', parseInt(id, 10)),
+            gauge_point: K.ITEM('u32', daily.list[id].points || 0),
+            mission_comp: K.ITEM('u32', daily.list[id].complete || 0),
+        });
+    }
     }
 
-    // Kaimei Riddles
-    if (version == 'v26') {
+    // Kaimei events (UniLab has them too)
+    if (version == 'v26' || version == 'v27') {
         // Kaimei! MN tanteisha
         player.riddles_data = {
             sp_riddles: [],
@@ -922,6 +1199,7 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
             do {
                 riddle = Math.floor(Math.random() * 20) + 1;
             } while (randomRiddles.indexOf(riddle) >= 0);
+            randomRiddles.push(riddle);
 
             player.riddles_data.sh_riddles.push({ sh_riddles_id: K.ITEM('u32', riddle) });
         }
@@ -1017,6 +1295,17 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
         }
     }
 
+    // High Cheers: per song EX gauge and clear level (popn.dll table 0x7d4570), read at login
+    if (version == 'v29') {
+        const exInfo = achievements.ex_info || {};
+        player.ex_info = Object.keys(exInfo).map(Number).sort((a, b) => a - b).map(music => ({
+            music_num: K.ITEM('s16', music),
+            point: K.ITEM('u8', exInfo[music].point || 0),
+            ex_gauge_lv: K.ARRAY('u8', fixedArray(exInfo[music].ex_gauge_lv, 4, 4)),
+            clear_lv: K.ARRAY('u8', fixedArray(exInfo[music].clear_lv, 4, 0)),
+        }));
+    }
+
     // High Cheers: Pop'n Basket event.
     if (version == 'v29') {
         const baskets = achievements.baskets || [];
@@ -1028,6 +1317,13 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
                 point: K.ITEM('u32', basket.point || 0),
                 is_cleared: K.ITEM('bool', basket.is_cleared || false),
             });
+        }
+        // serial code state (popn.dll table 0x7d3d20), only once the game saved one
+        if (achievements.ensta && achievements.ensta.length) {
+            player.event_p29.ensta = achievements.ensta.map(e => ({
+                serial_code: K.ITEM('str', String(e.serial_code || '').slice(0, 63)),
+                checked: K.ITEM('bool', e.checked ? 1 : 0),
+            }));
         }
     }
 
@@ -1042,11 +1338,17 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
     if (!refid) return send.deny();
 
     const version = getVersion(req);
+    // one save at a time per card, with the WebUI option pages (utils.withLock)
+    await utils.withLock(refid, async () => {
 
     const params = await utils.readParams(refid, version);
     const achievements = <AchievementsUsaneko>await utils.readAchievements(refid, version, createDefaultAchievements(version));
 
     utils.getExtraData(data, params, getExtraData(version, true));
+    if (version == 'v29') {
+        // an option or customize value changed on the WebUI during this credit beats the game's unchanged copy (options.ts)
+        Object.assign(params.params, playOptions.withWebEdits(refid, 'profile', params.params));
+    }
 
     if (version == 'v28' && params.params.tutorial !== undefined) {
         params.params.tutorial = normalizeV28Tutorial(Number(params.params.tutorial));
@@ -1062,7 +1364,7 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
             3: 'm39_mode_time10',
             4: 'm39_mode_time16',
         };
-        const startType = $(data.account).number('start_type', -1);
+        const startType = $(data.account || {}).number('start_type', -1);
         if (modeField[startType]) {
             const field = modeField[startType];
             params.params[field] = Number(params.params[field] || 0) + 1;
@@ -1114,7 +1416,7 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
         const update_count = $(course).number('update_count');
         const sheet_num = $(course).number('sheet_num');
 
-        achievements.courses[id] = {
+        achievements.courses[`${id}:${sheet_num}`] = {
             clear_type,
             clear_rank,
             total_score,
@@ -1152,6 +1454,8 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
         const param = $(item).number('param');
 
         const key = `${type}:${id}`;
+        // the forced unlock echoed back
+        if (!isModern(version) && type == 0 && id <= GAME_MAX_MUSIC_ID[version] && U.GetConfig("enable_force_unlock")) continue;
 
         achievements.items[key] = param;
     }
@@ -1168,6 +1472,22 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
         achievements.charas[id] = param;
     }
 
+    // NAVI-kun
+    const naviData = _.get(data, 'navi_data');
+    if (naviData) {
+        const points = _.get(naviData, 'raisePoint.@content');
+        if (_.isArray(points) && points.length == 5) {
+            params.params.navi_points = points.map(Number);
+        }
+        let navis = _.get(naviData, 'navi_param', []);
+        if (!_.isArray(navis)) navis = [navis];
+        if (!achievements.navi) achievements.navi = {};
+        for (const navi of navis) {
+            const id = $(navi).number('navi_id', -1);
+            if (id >= 0) achievements.navi[id] = $(navi).number('friendship', 0);
+        }
+    }
+
     // stamps
     if (!achievements.stamps) {
         achievements.stamps = { '0': 0 };
@@ -1178,29 +1498,28 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
         const cnt = $(stamp).number('cnt');
 
         achievements.stamps[id] = cnt;
+        if (id !== undefined && cnt !== undefined) (achievements as any).stamp_last = { id, cnt };
     }
 
-    // Usaneko
-    if (version == 'v24') {
-        // Daily missions
-        const date = new Date();
-        params.params.mission_date = date.getFullYear() + '-' + date.getMonth() + '-' + date.getDate();
-
-        achievements.missions = {};
-        for (const mission of getNodesAsArray(data, 'mission')) {
-            const id = $(mission).number('mission_id');
-            const gauge_point = $(mission).number('gauge_point');
-            const mission_comp = $(mission).number('mission_comp');
-
-            achievements.missions[id] = {
-                gauge_point,
-                mission_comp,
-            };
+    // Daily missions (a mission id 0 is what the game sends when it got none: skipped)
+    if (!isModern(version)) {
+        const day = new Date();
+        const dayKey = `${day.getFullYear()}-${day.getMonth() + 1}-${day.getDate()}`;
+        let daily = (achievements as any).daily_missions;
+        if (!daily || daily.date != dayKey) daily = { date: dayKey, list: {} };
+        let missions = _.get(data, 'mission', []);
+        if (!_.isArray(missions)) missions = [missions];
+        for (const mission of missions) {
+            const id = $(mission).number('mission_id', 0);
+            if (id > 0) {
+                daily.list[id] = { points: $(mission).number('gauge_point', 0), complete: $(mission).number('mission_comp', 0) };
+            }
         }
+        (achievements as any).daily_missions = daily;
     }
 
-    // Kamei Riddles
-    if (version == 'v26') {
+    // riddles (v26, and UniLab)
+    if (version == 'v26' || version == 'v27') {
         const playedRiddle = <number>params.params.sp_riddles_id;
         let riddlesData = _.get(data, 'riddles_data', []);
         if (!achievements.riddles) {
@@ -1247,7 +1566,7 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
             const point = $(team).number('point');
             const is_cleared = $(team).bool('is_cleared');
 
-            let savedTeam = _.find(achievements.team, {'team_id': team_id});
+            let savedTeam = _.find(achievements.team, {'ex_no': ex_no});
             if(_.isUndefined(savedTeam)) {
                 achievements.team.push({
                     team_id,
@@ -1256,7 +1575,7 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
                     is_cleared
                 });
             } else {
-                savedTeam.ex_no = ex_no;
+                savedTeam.team_id = team_id;
                 savedTeam.point = point;
                 savedTeam.is_cleared = is_cleared;
             }
@@ -1286,7 +1605,8 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
 
     // Jam&Fizz
     if (version == 'v28') {
-        let eventData = _.get(data, 'event_p28', []);
+        // a write without this node (e.g. only ex_info) leaves the event data as it is
+        const eventData = _.isPlainObject(_.get(data, 'event_p28')) ? _.get(data, 'event_p28') : {};
 
         // A true daily-bonus flag is echoed in the session-end write after
         // the award is processed. Save the day separately so the next login
@@ -1368,7 +1688,8 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
 
     // High Cheers: Pop'n Basket event.
     if (version == 'v29') {
-        const eventData = _.get(data, 'event_p29', []);
+        // a write without this node (e.g. only ex_info) leaves the event data as it is
+        const eventData = _.isPlainObject(_.get(data, 'event_p29')) ? _.get(data, 'event_p29') : {};
         achievements.basket_id = $(eventData).number('basket_id', achievements.basket_id || 0);
 
         if (_.isNil(achievements.baskets)) {
@@ -1386,10 +1707,36 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
                 savedBasket.is_cleared = is_cleared;
             }
         }
+        const ensta = getNodesAsArray(eventData, 'ensta').filter(e => _.isPlainObject(e));
+        if (ensta.length) {
+            achievements.ensta = ensta.map(e => ({ serial_code: $(e).str('serial_code', ''), checked: $(e).bool('checked') }));
+        }
+        saveExInfo(achievements, data);
+
+        // net VS record (ojama_condition comes as a comma separated string, the game reads it back as s8[74])
+        const netvs = _.get(data, 'netvs');
+        if (_.isPlainObject(netvs)) {
+            const list = (name: string) => {
+                const raw = _.get(netvs, `${name}.@content`);
+                if (_.isArray(raw)) return raw.map(Number);
+                if (typeof raw == 'string' || typeof raw == 'number') return String(raw).split(/[\s,]+/).filter(v => v !== '').map(Number);
+                return undefined;
+            };
+            const saved = params.params.m39_netvs || {};
+            for (const name of ['record', 'ojama_condition', 'set_ojama', 'set_recommend']) {
+                const value = list(name);
+                if (value && value.every(v => Number.isFinite(v))) saved[name] = value;
+            }
+            const plays = $(netvs).number('netvs_play_cnt', NaN);
+            if (Number.isFinite(plays)) saved.netvs_play_cnt = plays;
+            params.params.m39_netvs = saved;
+        }
     }
 
     await utils.writeParams(refid, version, params);
     await utils.writeAchievements(refid, version, achievements);
+    await stats.recordCredit(refid, version, params.params.chara);
+    });
 
     send.success();
 };
@@ -1404,7 +1751,7 @@ const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any
 
     const rivals = await utils.readRivals(refid);
 
-    if (no < 0 || no >= rivals.rivals.length) {
+    if (isNaN(no) || no < 0 || no >= rivals.rivals.length) {
         send.object({ result: K.ITEM('s8', 2) });
         return;
     }
@@ -1417,9 +1764,16 @@ const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any
             no: K.ITEM('s16', no),
             g_pm_id: K.ITEM('str', profile.friendId),
             name: K.ITEM('str', profile.name),
-            chara: K.ITEM('s16', params.params.chara || -1),
+            chara_num: K.ITEM('s16', _.defaultTo(params.params.chara, -1)),
+            // the name Jam&Fizz / High Cheers were tested with, kept next to chara_num
+            ...(isModern(version) ? { chara: K.ITEM('s16', params.params.chara || -1) } : {}),
             is_open: K.ITEM('s8', 1),
-            music: await getScores(rivals.rivals[no], version, true, false, isOmniRequest(req)),
+            ...(version == 'v29' ? {
+                nice: K.ARRAY('s16', (_.isArray(params.params.nice) ? params.params.nice : [])
+                    .slice(0, 100).concat(Array(100).fill(-1)).slice(0, 100)),
+            } : {}),
+            // a rival's records of this version only (score sharing applies to the player's own records)
+            music: await getScores(rivals.rivals[no], version, true, true, isOmniRequest(req)),
         }
     }
 
@@ -1430,6 +1784,8 @@ const getPhase = (version: String): Phase[] => {
     let phase = [];
     switch(version) {
         case 'v29':
+            phase = PHASE['v29'];
+            break;
         case 'v28':
             phase = PHASE['v28'];
         case 'v27':
@@ -1446,27 +1802,43 @@ const getPhase = (version: String): Phase[] => {
 }
 
 const getExtraData = (version: String, full: boolean = false): ExtraData => {
-    let extraData = _.cloneDeep(EXTRA_DATA_COMMON);
+    // always a new object: merging into EXTRA_DATA_COMMON changed it for every version
     if (full) {
-        extraData = _.merge(extraData, EXTRA_DATA_V29, EXTRA_DATA_V28, EXTRA_DATA_V27, EXTRA_DATA_V26);
-    } else {
-        switch(version) {
-            case 'v29':
-                extraData = _.merge(extraData, EXTRA_DATA_V29);
-                break;
-            case 'v28':
-                extraData = _.merge(extraData, EXTRA_DATA_V28);
-                break;
-            case 'v27':
-                extraData = _.merge(extraData, EXTRA_DATA_V27);
-                break;
-            case 'v26':
-                extraData = _.merge(extraData, EXTRA_DATA_V26);
-                break;
-        }
+        return _.merge({}, EXTRA_DATA_COMMON, EXTRA_DATA_V29, EXTRA_DATA_V28, EXTRA_DATA_V27, EXTRA_DATA_V26);
     }
-    return extraData;
+    switch (version) {
+        case 'v29':
+            return _.merge({}, EXTRA_DATA_COMMON, EXTRA_DATA_MODERN_DEFAULTS, EXTRA_DATA_V29);
+        case 'v28':
+            return _.merge({}, EXTRA_DATA_COMMON, EXTRA_DATA_MODERN_DEFAULTS, EXTRA_DATA_V28);
+        case 'v27':     // UniLab also has the event2021 / sp_riddles_id fields of Kaimei
+            return _.merge({}, EXTRA_DATA_COMMON, EXTRA_DATA_V26, EXTRA_DATA_V27);
+        case 'v26':
+            return _.merge({}, EXTRA_DATA_COMMON, EXTRA_DATA_V26);
+    }
+    return _.merge({}, EXTRA_DATA_COMMON);
 }
+
+/** An array of exactly `length` numbers, padded with `fill`. */
+const fixedArray = (value: any, length: number, fill: number): number[] =>
+    (_.isArray(value) ? value.map(Number) : []).slice(0, length).concat(Array(length).fill(fill)).slice(0, length);
+
+/** ex_info nodes of a High Cheers request, kept per song (the game may send only the songs it changed). */
+const saveExInfo = (achievements: AchievementsUsaneko, data: any) => {
+    const nodes = getNodesAsArray(data, 'ex_info').filter(e => _.isPlainObject(e));
+    if (!nodes.length) return false;
+    if (!achievements.ex_info) achievements.ex_info = {};
+    for (const node of nodes) {
+        const music = $(node).number('music_num', -1);
+        if (!(music >= 0)) continue;
+        achievements.ex_info[music] = {
+            point: $(node).number('point', 0),
+            ex_gauge_lv: fixedArray($(node).numbers('ex_gauge_lv'), 4, 4),
+            clear_lv: fixedArray($(node).numbers('clear_lv'), 4, 0),
+        };
+    }
+    return true;
+};
 
 const getNodesAsArray = (data: any, nodeName: string): any[] => {
     let elements = _.get(data, nodeName, []);
@@ -1512,11 +1884,21 @@ const GAME_MAX_MUSIC_ID = {
     v29: 2373
 }
 
+// The last chart number the game keeps per song (High Cheers has 7 chart slots, popn.dll 0xb49b0)
+const MAX_SHEET = {
+    v24: 3, v25: 3, v26: 3, v27: 3, v28: 3,
+    v29: 6,
+};
+
+// High Cheers songs with music flag 0x20000 (popn.dll 2026041500, music table at 0x7061fc + id * 0x138):
+// playable only when info.common lists them in license_music
+const LICENSE_MUSIC_V29 = [670, 2208, 2236, 2257, 2272, 2286, 2288, 2289, 2290, 2309, 2312, 2313, 2314, 2316, 2318, 2319, 2320, 2321];
+
 const GAME_MAX_DECO_ID = {
     v24: 97,
     v25: 133,
     v26: 133,
-    v27: 81,
+    v27: 109,
     v28: 81,
     v29: 81
 }
@@ -1599,6 +1981,18 @@ const PHASE = {
         { id: 12, p: 2 }, // BEMANI Pro League 3 ad in attract mode (0: disabled, 1: enabled, 2: ended)
         { id: 13, p: 2 }, // Unknown event (0-2)
     ],
+    // High Cheers takes event ids 0-7 only (popn.dll 0x93f60) and clamps each to its last state
+    // (states per id: 8, 2, 4, 0, 12, 3, 2, 2, table at 0x5f4ac0)
+    v29: [
+        { id: 0, p: 7 },   // song unlocks, 1-7: steps (also picks the title demos)
+        { id: 1, p: 1 },   // 1: about 115 older songs (2040-2187) unlocked for good
+        { id: 2, p: 3 },   // extra / super extra stage songs per step (0-3), music select theme
+        { id: 3, p: 0 },   // national VS (always off in this build)
+        { id: 4, p: 11 },  // Hit Popkun event, 1-11: steps (10 and 11 unlock 2303, 2296, 2340)
+        { id: 5, p: 2 },   // music select categories -82 / -83, not added at 2 (meaning unknown, value as before)
+        { id: 6, p: 1 },   // attract demo 12
+        { id: 7, p: 1 },   // mode select slots 4 and 5 (with the operator setting)
+    ],
     v28: [
         { id: 0, p: 12 },  // Music phase (0: No unlock, 1-12: steps)
         { id: 1, p: 9 },   // Permanent song unlocks (0-9)
@@ -1617,11 +2011,11 @@ const EXTRA_DATA_COMMON: ExtraData = {
     tutorial: { type: 's16', path: 'account', default: -1 },
     area_id: { type: 's16', path: 'account', default: 51 },
     read_news: { type: 's16', path: 'account', default: 0 },
-    nice: { type: 's16', path: 'account', default: Array(100).fill(-1), isArray: true },
+    nice: { type: 's16', path: 'account', default: Array(30).fill(-1), isArray: true },
     favorite_chara: { type: 's16', path: 'account', default: Array(20).fill(-1), isArray: true },
     special_area: { type: 's16', path: 'account', default: Array(8).fill(-1), isArray: true },
     chocolate_charalist: { type: 's16', path: 'account', default: Array(5).fill(-1), isArray: true },
-    chocolate_sp_chara: { type: 's32', path: 'account', default: 0 },
+    chocolate_sp_chara: { type: 's32', path: 'account', default: -1 },
     chocolate_pass_cnt: { type: 's32', path: 'account', default: 0 },
     chocolate_hon_cnt: { type: 's32', path: 'account', default: 0 },
     chocolate_giri_cnt: { type: 's32', path: 'account', default: 0 },
@@ -1635,23 +2029,24 @@ const EXTRA_DATA_COMMON: ExtraData = {
     ranking_news_last_no: { type: 's32', path: 'account', default: 0 },
     power_point: { type: 's32', path: 'account', default: 0 },
     player_point: { type: 's32', path: 'account', default: 300 },
-    power_point_list: { type: 's32', path: 'account', default: [0], isArray: true },
+    power_point_list: { type: 's32', path: 'account', default: Array(20).fill(-1), isArray: true },
 
     mode: { type: 'u8', path: 'config', default: 0 },
-    chara: { type: 's16', path: 'config', default: 0 },
-    music: { type: 's16', path: 'config', default: 0 },
+    // -1 = nothing chosen yet: the game then starts on its own default (Nyami), not on character 0
+    chara: { type: 's16', path: 'config', default: -1 },
+    music: { type: 's16', path: 'config', default: -1 },
     sheet: { type: 'u8', path: 'config', default: 0 },
-    category: { type: 's8', path: 'config', default: 0 },
-    sub_category: { type: 's8', path: 'config', default: 0 },
-    chara_category: { type: 's8', path: 'config', default: 0 },
-    course_id: { type: 's16', path: 'config', default: 0 },
-    course_folder: { type: 's8', path: 'config', default: 0 },
-    ms_banner_disp: { type: 's8', path: 'config', default: 0 },
-    ms_down_info: { type: 's8', path: 'config', default: 0 },
-    ms_side_info: { type: 's8', path: 'config', default: 0 },
-    ms_raise_type: { type: 's8', path: 'config', default: 0 },
-    ms_rnd_type: { type: 's8', path: 'config', default: 0 },
-    banner_sort: { type: 's8', path: 'config', default: 0 },
+    category: { type: 's8', path: 'config', default: -1 },
+    sub_category: { type: 's8', path: 'config', default: -1 },
+    chara_category: { type: 's8', path: 'config', default: -1 },
+    course_id: { type: 's16', path: 'config', default: -1 },
+    course_folder: { type: 's8', path: 'config', default: -1 },
+    ms_banner_disp: { type: 's8', path: 'config', default: -1 },
+    ms_down_info: { type: 's8', path: 'config', default: -1 },
+    ms_side_info: { type: 's8', path: 'config', default: -1 },
+    ms_raise_type: { type: 's8', path: 'config', default: -1 },
+    ms_rnd_type: { type: 's8', path: 'config', default: -1 },
+    banner_sort: { type: 's8', path: 'config', default: -1 },
 
     hispeed: { type: 's16', path: 'option', default: 10 },
     popkun: { type: 'u8', path: 'option', default: 0 },
@@ -1678,6 +2073,27 @@ const EXTRA_DATA_COMMON: ExtraData = {
     comment_1: { type: 'u16', path: 'customize', default: 0 },
     comment_2: { type: 'u16', path: 'customize', default: 0 },
 }
+
+// Jam&Fizz and High Cheers keep the defaults they were tested with on real cabinets
+// (the -1 defaults above come from the bemaniutils comparison of usaneko..UniLab).
+// High Cheers overrides `chara` and `music` again in EXTRA_DATA_V29.
+const EXTRA_DATA_MODERN_DEFAULTS: ExtraData = {
+    nice: { type: 's16', path: 'account', default: Array(100).fill(-1), isArray: true },
+    chocolate_sp_chara: { type: 's32', path: 'account', default: 0 },
+    chara: { type: 's16', path: 'config', default: 0 },
+    music: { type: 's16', path: 'config', default: 0 },
+    category: { type: 's8', path: 'config', default: 0 },
+    sub_category: { type: 's8', path: 'config', default: 0 },
+    chara_category: { type: 's8', path: 'config', default: 0 },
+    ms_banner_disp: { type: 's8', path: 'config', default: 0 },
+    ms_down_info: { type: 's8', path: 'config', default: 0 },
+    ms_side_info: { type: 's8', path: 'config', default: 0 },
+    ms_raise_type: { type: 's8', path: 'config', default: 0 },
+    ms_rnd_type: { type: 's8', path: 'config', default: 0 },
+    banner_sort: { type: 's8', path: 'config', default: 0 },
+    course_id: { type: 's16', path: 'config', default: 0 },
+    course_folder: { type: 's8', path: 'config', default: 0 },
+};
 
 const EXTRA_DATA_V26: ExtraData = {
     card_again_count: { type: 's16', path: 'account', default: 0 },
@@ -1721,7 +2137,14 @@ const EXTRA_DATA_V29: ExtraData = {
     latest_music: { type: 's16', path: 'account', default: Array(30).fill(-1), isArray: true },
     // High Cheers expanded this from the 20-entry player24 layout.
     favorite_chara: { type: 's16', path: 'account', default: Array(100).fill(-1), isArray: true },
-    popn_class: { type: 's8', path: 'account', default: 1 },
+    // defaults of a card High Cheers never saved: the game's own (its account / config tables in popn.dll)
+    popn_class: { type: 's8', path: 'account', default: -1 },
+    // -1 = nothing chosen yet, as in usaneko..UniLab. High Cheers takes negative numbers as special values
+    // (popn.dll: character -7..-1 pass 0x18005d640 and -1 shows the "welcome" picture, 0x18005eb1a; song numbers
+    // down to -85 pass 0x180076670 and a negative saved song means "none", 0x1800ae1d6). With 0 a new card started on
+    // character 0 (bamb_1a) with the cursor on song 0.
+    chara: { type: 's16', path: 'config', default: -1 },
+    music: { type: 's16', path: 'config', default: -1 },
     read_policy: { type: 's16', path: 'account', default: 0 },
     language: { type: 's8', path: 'account', default: -1 },
     // `ep` is the six-segment 超EXTRA gauge. `estatus` is the companion
@@ -1735,8 +2158,9 @@ const EXTRA_DATA_V29: ExtraData = {
     h_vol: { type: 's8', path: 'config', default: 1 },
     hiscore_disp: { type: 'bool', path: 'config', default: 0 },
     lane_type: { type: 's8', path: 'config', default: 0 },
-    brightness: { type: 's8', path: 'config', default: 32 },
-    key_beam: { type: 's8', path: 'config', default: 5 },
+    // lane brightness 100 - 0 and key beam 120 - -20 (official guide); the game starts both at 100
+    brightness: { type: 's8', path: 'config', default: 100 },
+    key_beam: { type: 's8', path: 'config', default: 100 },
     lane_line: { type: 's8', path: 'config', default: 1 },
     judge_ad: { type: 's8', path: 'option', default: 0 },
     roof: { type: 's16', path: 'option', default: 0 },

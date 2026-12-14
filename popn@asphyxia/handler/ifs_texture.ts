@@ -1,7 +1,15 @@
-import * as crypto from 'crypto';
-import * as fs from 'fs';
-import * as path from 'path';
-import * as zlib from 'zlib';
+// Node built-ins, declared here because the developer mode (--dev) type-checks plugins without Node's
+// type definitions. The declarations are local to this file.
+declare const require: any;
+declare const Buffer: any;
+declare type Buffer = any;
+declare const process: any;
+declare const BigInt: any;
+const crypto = require('crypto');
+declare const setImmediate: any;
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
 
 type KNode = {
   name: string;
@@ -477,8 +485,12 @@ export const replaceIfsTexture = (
   return encodePng(width, height, rgba);
 };
 
-export const extractIfsTextures = (source: string, outputRoot: string): string[] => {
-  const input = fs.readFileSync(source);
+export const extractIfsTextures = (source: string, outputRoot: string): string[] =>
+  extractIfsTexturesFromBuffer(fs.readFileSync(source), path.basename(source, path.extname(source)), outputRoot);
+
+/** As extractIfsTextures, for an IFS already in memory (`stem` names the output folder: <stem>_ifs). */
+export const extractIfsTexturesFromBuffer = (input: Buffer, stem: string, outputRoot: string): string[] => {
+  if (stem.includes('/') || stem.includes('\\') || stem.includes('\0')) throw new Error('IFS name contains an invalid path.');
   if (input.length < 36 || input.readUInt32BE(0) !== 0x6cad8f89 || input.readUInt16BE(4) < 2) throw new Error('Unsupported or invalid IFS file');
   const manifestEnd = input.readUInt32BE(16);
   if (manifestEnd <= 36 || manifestEnd > input.length) throw new Error('Invalid IFS manifest size');
@@ -494,7 +506,7 @@ export const extractIfsTextures = (source: string, outputRoot: string): string[]
   const textureListData = input.subarray(manifestEnd + textureListEntry[1].offset, manifestEnd + textureListEntry[1].offset + textureListEntry[1].size);
   const textureList = readKBin(textureListData);
   const compress = textureList.attrs.compress || '';
-  const outputDirectory = path.join(outputRoot, `${path.basename(source, path.extname(source))}_ifs`);
+  const outputDirectory = path.join(outputRoot, `${stem}_ifs`);
   fs.mkdirSync(outputDirectory, { recursive: true });
   const outputs: string[] = [];
   for (const texture of textureList.children) {
@@ -523,4 +535,79 @@ export const extractIfsTextures = (source: string, outputRoot: string): string[]
     }
   }
   return outputs;
+};
+
+export interface IfsEntry {
+  name: string;
+  /** absolute offset in the archive file */
+  offset: number;
+  size: number;
+}
+
+/**
+ * Lists the files of an IFS archive from its manifest only, without reading the data. Large archives
+ * (the song banners, kc_jka.ifs, are 254 MB; the result screen characters, ha_chara_23_jka.ifs, 1 GB) hold
+ * one small IFS per song or character, so a single one can be taken out without reading the rest.
+ */
+export const listIfsEntries = (source: string): IfsEntry[] => {
+  const fd = fs.openSync(source, 'r');
+  try {
+    const head = Buffer.alloc(36);
+    if (fs.readSync(fd, head, 0, 36, 0) !== 36 || head.readUInt32BE(0) !== 0x6cad8f89) throw new Error('Unsupported or invalid IFS file');
+    const manifestEnd = head.readUInt32BE(16);
+    const total = fs.fstatSync(fd).size;
+    if (manifestEnd <= 36 || manifestEnd > total || manifestEnd > 64 * 1024 * 1024) throw new Error('Invalid IFS manifest size');
+    const manifestData = Buffer.alloc(manifestEnd - 36);
+    fs.readSync(fd, manifestData, 0, manifestData.length, 36);
+    const manifest = readKBin(manifestData);
+    const entries: IfsEntry[] = [];
+    for (const node of walk(manifest)) {
+      if (node.values.length !== 3 || node.valueOffset === undefined) continue;
+      const offset = manifestEnd + Number(node.values[0]), size = Number(node.values[1]);
+      if (!Number.isInteger(offset) || !Number.isInteger(size) || size < 0 || offset + size > total) continue;
+      entries.push({ name: fixedName(node.name), offset, size });
+    }
+    return entries;
+  } finally {
+    fs.closeSync(fd);
+  }
+};
+
+/** Lets the server answer other requests (WebUI, the game) before going on with a long job. */
+export const yieldToServer = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+/** As forEachIfsEntry, giving the server a turn after every file. */
+export const forEachIfsEntryAsync = async (source: string, want: (name: string) => boolean, visit: (name: string, data: Buffer) => void): Promise<number> => {
+  const entries = listIfsEntries(source).filter((entry) => entry.size > 0 && entry.size <= 256 * 1024 * 1024 && want(entry.name));
+  const fd = fs.openSync(source, 'r');
+  try {
+    for (const entry of entries) {
+      const data = Buffer.alloc(entry.size);
+      fs.readSync(fd, data, 0, entry.size, entry.offset);
+      visit(entry.name, data);
+      await yieldToServer();
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return entries.length;
+};
+
+/**
+ * Reads the files of an archive that `want` picks, one at a time, reading the manifest once (the song banner
+ * archive holds about 2,400 small IFS files). `visit` gets each file's name and data.
+ */
+export const forEachIfsEntry = (source: string, want: (name: string) => boolean, visit: (name: string, data: Buffer) => void): number => {
+  const entries = listIfsEntries(source).filter((entry) => entry.size > 0 && entry.size <= 256 * 1024 * 1024 && want(entry.name));
+  const fd = fs.openSync(source, 'r');
+  try {
+    for (const entry of entries) {
+      const data = Buffer.alloc(entry.size);
+      fs.readSync(fd, data, 0, entry.size, entry.offset);
+      visit(entry.name, data);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return entries.length;
 };

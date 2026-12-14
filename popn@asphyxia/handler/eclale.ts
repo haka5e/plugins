@@ -1,6 +1,10 @@
+// BigInt, declared here because the developer mode (--dev) type-checks plugins against an older library.
+declare const BigInt: any;
 import { AchievementsEclale } from "../models/achievements";
 import { ExtraData, Params, Phase } from "../models/common";
 import * as utils from "./utils";
+import * as stats from "./stats";
+import * as courseRank from "./course";
 
 export const setRoutes = () => {
     R.Route(`info23.common`, getInfo);
@@ -12,12 +16,15 @@ export const setRoutes = () => {
     R.Route(`player23.write_music`, writeScore);
     R.Route(`player23.write`, write);
     R.Route(`player23.friend`, friend);
+    R.Route(`player23.conversion`, courseRank.conversion(() => version, newPlayer));
+    R.Route(`player23.write_course`, courseRank.handler(() => version, true));
+    R.Route(`player23.update_ranking`, courseRank.handler(() => version, false));
 }
 
 /**
  * Return current state of the game (phase, good prices, etc...)
  */
-const getInfoCommon = (req: EamuseInfo) => {
+const getInfoCommon = async (req: EamuseInfo) => {
     const result: any = {
         phase: [],
         area: [],
@@ -63,21 +70,28 @@ const getInfoCommon = (req: EamuseInfo) => {
         });
     }
 
-    // TODO : Course ranking
-    // TODO : Most popular characters
-    // TODO : Most popular music
+    // Course ranking: needs the official ranking courses (which songs, which weeks); not sent
+
+    // Most used characters and most played songs, over every card of this server
+    result.popular = (await stats.popularChara(version, 20)).map((chara, i) => ({
+        rank: K.ITEM('s16', i + 1),
+        chara_num: K.ITEM('s16', chara),
+    }));
+    result.popular_music = (await stats.hitChart(version, 500, GAME_MAX_MUSIC_ID)).map(music => ({
+        music_num: K.ITEM('s16', music),
+    }));
 
     return result;
 }
 
 const getInfo = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> => {
-    return send.object(getInfoCommon(req));
+    return send.object(await getInfoCommon(req));
 }
 
 const start = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> => {
     const result = {
         play_id: K.ITEM('s32', 1),
-        ...getInfoCommon(req),
+        ...(await getInfoCommon(req)),
     };
     await send.object(result);
 };
@@ -122,13 +136,14 @@ const buy = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> =
     }
 
     if (lumina >= price) {
-        const params = await utils.readParams(refid, version);
-        params.params.player_point = lumina - price;
-        await utils.writeParams(refid, version, params);
-
         const achievements = <AchievementsEclale>await utils.readAchievements(refid, version, defaultAchievements);
+        if (!achievements.items) achievements.items = {};
         achievements.items[`${type}:${id}`] = param;
         await utils.writeAchievements(refid, version, achievements);
+
+        const params = await utils.readParams(refid, version);
+        params.params.lumina = lumina - price;
+        await utils.writeParams(refid, version, params);
     }
     send.success();
 };
@@ -149,7 +164,8 @@ const readScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<
  * @param forFriend If true, format the output for friend request.
  */
 const getScores = async (refid: string, forFriend: boolean = false) => {
-    const scoresData = await utils.readScores(refid, version);
+    // a rival's records of this version only (score sharing applies to the player's own records)
+    const scoresData = await utils.readScores(refid, version, forFriend);
     const result = [];
 
     for (const key in scoresData.scores) {
@@ -169,6 +185,7 @@ const getScores = async (refid: string, forFriend: boolean = false) => {
             900: 9,
             1000: 10,
             1100: 11,
+            1200: 4,   // High Cheers' LONG POP off clear, shown as the EASY clear
         }[score.clear_type] || 0;
 
         if (music > GAME_MAX_MUSIC_ID) {
@@ -205,7 +222,8 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
     const refid = $(data).str('ref_id');
     if (!refid) return send.deny();
 
-    const music = $(data).number('music_num');
+    const music = $(data).number('music_num', -1);
+    if (music < 0) return send.success();
     const sheet = $(data).number('sheet_num');
     const clear_type = {
         1: 100,
@@ -229,17 +247,18 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
         scoresData.scores[key] = {
             score,
             cnt: 1,
-            clear_type
+            clear_type: clear_type || 0
         };
     } else {
         scoresData.scores[key] = {
             score: Math.max(score, scoresData.scores[key].score),
             cnt: scoresData.scores[key].cnt + 1,
-            clear_type: Math.max(clear_type, scoresData.scores[key].clear_type || 0)
+            clear_type: Math.max(clear_type || 0, scoresData.scores[key].clear_type || 0)
         };
     }
 
-    utils.writeScores(refid, version, scoresData);
+    await utils.writeScores(refid, version, scoresData);
+    await stats.recordMusic(refid, version, [music]);
 
     send.success();
 };
@@ -252,6 +271,7 @@ const writeScore = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
 const getProfile = async (refid: string, name?: string) => {
     const profile = await utils.readProfile(refid);
     const rivals = await utils.readRivals(refid);
+    const play = stats.view(await stats.readStats(refid, version), 5);
 
     if (name && name.length > 0) {
         profile.name = name;
@@ -292,14 +312,13 @@ const getProfile = async (refid: string, name?: string) => {
             license_data: K.ARRAY('s16', Array(20).fill(-1)),
             active_fr_num: K.ITEM('u8', rivals.rivals.length),
 
-            // TODO: replace with real data
-            total_play_cnt: K.ITEM('s16', 100),
-            today_play_cnt: K.ITEM('s16', 50),
-            consecutive_days: K.ITEM('s16', 365),
-            total_days: K.ITEM('s16', 366),
-            interval_day: K.ITEM('s16', 1),
+            total_play_cnt: K.ITEM('s16', Math.min(play.total, 32767)),
+            today_play_cnt: K.ITEM('s16', play.today),
+            consecutive_days: K.ITEM('s16', play.consecutive),
+            total_days: K.ITEM('s16', play.totalDays),
+            interval_day: K.ITEM('s16', play.interval),
             my_best: K.ARRAY('s16', myBest),
-            latest_music: K.ARRAY('s16', [-1, -1, -1, -1, -1]),
+            latest_music: K.ARRAY('s16', play.latest),
         },
         netvs: {
             record: K.ARRAY('s16', [0, 0, 0, 0, 0, 0]),
@@ -315,6 +334,9 @@ const getProfile = async (refid: string, name?: string) => {
             set_ojama: K.ARRAY('s8', [0, 0, 0]),
             set_recommend: K.ARRAY('s8', [0, 0, 0]),
             netvs_play_cnt: K.ITEM('u32', 0),
+        },
+        eaappli: {
+            relation: K.ITEM('s8', -1),
         },
         custom_cate: {
             valid: K.ITEM('s8', 0),
@@ -358,6 +380,7 @@ const getProfile = async (refid: string, name?: string) => {
         const keyData = key.split(':');
         const type = parseInt(keyData[0], 10);
         const id = parseInt(keyData[1], 10);
+        if (type == 0 && U.GetConfig("enable_force_unlock")) continue;     // already sent as forced unlocks
 
         const item: any = {
             type: K.ITEM('u8', type),
@@ -385,6 +408,9 @@ const getProfile = async (refid: string, name?: string) => {
     const params = await utils.readParams(refid, version);
     utils.addExtraData(player, params, extraData);
 
+    // Course results
+    player.course = await courseRank.profileNodes(refid, version);
+
     return player;
 }
 
@@ -411,11 +437,11 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
     }
 
     for (const medal of medals) {
-        const id = $(medal).number('medal_id');
-        const level = $(medal).number('level');
-        const exp = $(medal).number('exp');
-        const set_count = $(medal).number('set_count');
-        const get_count = $(medal).number('get_count');
+        const id = $(medal).number('medal_id', 0);
+        const level = $(medal).number('level', 0);
+        const exp = $(medal).number('exp', 0);
+        const set_count = $(medal).number('set_count', 0);
+        const get_count = $(medal).number('get_count', 0);
 
         achievements.medals[id] = {
             level,
@@ -441,6 +467,7 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
         const param = $(item).number('param');
 
         const key = `${type}:${id}`;
+        if (type == 0 && U.GetConfig("enable_force_unlock")) continue;     // the forced unlock echoed back
 
         achievements.items[key] = param;
     }
@@ -464,6 +491,7 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
 
     await utils.writeParams(refid, version, params);
     await utils.writeAchievements(refid, version, achievements);
+    await stats.recordCredit(refid, version, params.params.chara);
 
     send.success();
 };
@@ -477,7 +505,7 @@ const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any
 
     const rivals = await utils.readRivals(refid);
 
-    if (no < 0 || no >= rivals.rivals.length) {
+    if (isNaN(no) || no < 0 || no >= rivals.rivals.length) {
         send.object({ result: K.ITEM('s8', 2) });
         return;
     }
@@ -490,7 +518,7 @@ const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any
             no: K.ITEM('s16', no),
             g_pm_id: K.ITEM('str', profile.friendId),
             name: K.ITEM('str', profile.name),
-            chara: K.ITEM('s16', params.params.chara || -1),
+            chara_num: K.ITEM('s16', _.defaultTo(params.params.chara, -1)),
             is_open: K.ITEM('s8', 1),
             music: await getScores(rivals.rivals[no], true),
         }
@@ -525,7 +553,7 @@ const phase: Phase[] = [
     { id: 9, p: 4 },
     { id: 10, p: 4 },
     { id: 11, p: 1 },
-    { id: 12, p: 1 },
+    { id: 12, p: 0 },     // net taisen: no matching server
     { id: 13, p: 4 },
 ];
 const extraData: ExtraData = {
@@ -533,7 +561,7 @@ const extraData: ExtraData = {
     area_id: { type: 's16', path: 'account', default: 0 },
     lumina: { type: 's16', path: 'account', default: 300 },
     read_news: { type: 's16', path: 'account', default: 0 },
-    welcom_pack: { type: 'bool', path: 'account', default: 1 },
+    welcom_pack: { type: 'bool', path: 'account', default: 0 },     // true = extra stage every credit
     medal_set: { type: 's16', path: 'account', default: Array(4).fill(0), isArray: true },
     nice: { type: 's16', path: 'account', default: Array(30).fill(-1), isArray: true },
     favorite_chara: { type: 's16', path: 'account', default: Array(20).fill(-1), isArray: true },
@@ -572,8 +600,8 @@ const extraData: ExtraData = {
     category: { type: 's8', path: 'config', default: -1 },
     sub_category: { type: 's8', path: 'config', default: -1 },
     chara_category: { type: 's8', path: 'config', default: -1 },
-    course_id: { type: 's16', path: 'config', default: 0 },
-    course_folder: { type: 's8', path: 'config', default: 0 },
+    course_id: { type: 's16', path: 'config', default: -1 },
+    course_folder: { type: 's8', path: 'config', default: -1 },
     ms_banner_disp: { type: 's8', path: 'config', default: 0 },
     ms_down_info: { type: 's8', path: 'config', default: 0 },
     ms_side_info: { type: 's8', path: 'config', default: 0 },

@@ -1,4 +1,6 @@
 div
+  style.
+    #popn-asset-running .progress { margin: .6rem 0 .2rem; }
   .card
     .card-header
       p.card-header-title
@@ -8,7 +10,13 @@ div
     .card-content
       h2.title.is-5 High Cheers WebUI Assets
       .notification.is-info
-        | Set Game Data Directory in plugin Config to the game-data root (the folder containing plain_data), not plain_data or tex itself. Refresh downloads official WebUI thumbnails/status assets, imports optional data_mods XML overrides, and extracts only missing game previews. Game files are never changed.
+        | Set Game Data Directory in plugin Config to the game-data root (the folder containing plain_data), not plain_data or tex itself. Refresh downloads official WebUI thumbnails/status assets, imports optional data_mods XML overrides, extracts only missing game previews, and prepares the PLAY SHARE pictures and option icons. Game files are never changed.
+      .notification.is-warning.is-light.is-hidden#popn-asset-running
+        strong Updating assets...
+        progress.progress.is-small.is-primary(max="100")
+        span#popn-asset-elapsed
+        |  This takes a few minutes. You can leave this page: the update keeps running on the server, and the game is still answered meanwhile.
+      .notification.is-hidden#popn-asset-done
       .field
         button.button.is-primary#popn-update-assets(type="button")
           span.icon
@@ -25,35 +33,90 @@ div
         textarea.textarea#popn-update-log(rows="24" disabled)
   script.
     (() => {
-      const button = document.getElementById('popn-update-assets');
-      const log = document.getElementById('popn-update-log');
-      const size = document.getElementById('popn-asset-size');
+      const $ = (id) => document.getElementById(id);
+      const button = $('popn-update-assets');
+      const clear = $('popn-clear-assets');
+      const log = $('popn-update-log');
+      const size = $('popn-asset-size');
+      const running = $('popn-asset-running');
+      const done = $('popn-asset-done');
+      const unwrap = (response) => (response && response.data !== undefined ? response.data : response);
       const formatSize = (bytes) => bytes < 1024 * 1024 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-      const refreshSize = async () => { try { const response = await emit('getPnmAssetStorage'); const data = response && response.data ? response.data : response; size.textContent = formatSize(Number(data.bytes || 0)); } catch (_) { size.textContent = 'Unavailable'; } };
-      refreshSize();
-      document.getElementById('popn-clear-assets').addEventListener('click', async () => {
-        if (!confirm('Delete generated game assets and catalogs? They can be recreated with Refresh assets.')) return;
-        const response = await emit('clearPnmGeneratedAssets'); const data = response && response.data ? response.data : response;
-        log.value = (data.logs || []).join('\n'); await refreshSize();
-      });
+      const refreshSize = async () => { try { const data = unwrap(await emit('getPnmAssetStorage')); size.textContent = formatSize(Number(data.bytes || 0)); } catch (_) { size.textContent = 'Unavailable'; } };
+      const renderLogs = (data) => { const lines = (data && data.logs) || []; log.value = lines.join('\n'); log.scrollTop = log.scrollHeight; };
+      const minutes = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+      let timer = null;
+
+      const showRunning = (startedAt) => {
+        running.classList.remove('is-hidden'); done.className = 'notification is-hidden';
+        button.disabled = true; clear.disabled = true;
+        $('popn-asset-elapsed').textContent = startedAt ? 'Elapsed ' + minutes(Date.now() - startedAt) + '.' : '';
+      };
+      const showDone = (data) => {
+        running.classList.add('is-hidden');
+        button.disabled = false; clear.disabled = false;
+        const result = data.result || {};
+        if (result.status === 'ok') {
+          done.className = 'notification is-success is-light';
+          done.textContent = `Done in ${minutes((data.finishedAt || 0) - (data.startedAt || 0))}: ${result.songs || 0} songs, ${result.characters || 0} characters, `
+            + `${result.playShareBanners || 0} song banners and ${result.playShareCharacters || 0} character pictures for PLAY SHARE.`;
+        } else if (data.finishedAt) {
+          done.className = 'notification is-danger is-light';
+          done.textContent = 'The update stopped with an error. See the console below.';
+        }
+        refreshSize();
+      };
+      // ask the server how far it got, until it is done
+      // only the newest watch keeps asking (a click while one is waiting for an answer would start a second)
+      let watching = 0;
+      const watch = () => {
+        clearTimeout(timer);
+        const mine = ++watching;
+        const tick = async () => {
+          if (mine !== watching) return;
+          let data;
+          try { data = unwrap(await emit('getPnmAssetUpdateLog')); } catch (_) { if (mine === watching) timer = setTimeout(tick, 1500); return; }
+          if (mine !== watching) return;
+          renderLogs(data);
+          if (data.running) { showRunning(data.startedAt); timer = setTimeout(tick, 1000); } else showDone(data);
+        };
+        tick();
+      };
+
       button.addEventListener('click', async () => {
         button.disabled = true;
-        log.value = 'Running extraction...\n';
-        const renderLogs = (data) => { const lines = (data && data.logs) || []; log.value = lines.join('\n'); log.scrollTop = log.scrollHeight; };
-        const poll = setInterval(async () => {
-          try { const response = await emit('getPnmAssetUpdateLog'); renderLogs(response && response.data ? response.data : response); } catch (_) { /* extraction can temporarily hold the event worker */ }
-        }, 300);
+        log.value = 'Starting...\n';
         try {
-          const response = await emit('syncPnmDecorationAssets');
-          const data = response && response.data ? response.data : response;
-          renderLogs(data);
-          if (!log.value) log.value = 'No result returned.';
+          const data = unwrap(await emit('syncPnmDecorationAssets'));
+          showRunning(data && data.startedAt);
+          watch();
         } catch (error) {
           log.value += `ERROR: ${error}`;
-        } finally {
-          clearInterval(poll);
+          button.disabled = false;
         }
-        button.disabled = false;
-        refreshSize();
       });
+      clear.addEventListener('click', async () => {
+        if (!confirm('Delete generated game assets and catalogs? They can be recreated with Refresh assets.')) return;
+        clear.disabled = true; button.disabled = true;
+        try {
+          const data = unwrap(await emit('clearPnmGeneratedAssets'));
+          log.value = (data.logs || []).join('\n'); await refreshSize();
+        } catch (error) { log.value += `ERROR: ${error}`; }
+        clear.disabled = false; button.disabled = false;
+      });
+
+      // an update started earlier (or from another browser) is shown as running. One request at a time:
+      // CORE answers 500 to WebUI events that arrive at the same moment.
+      // The buttons wait until the page knows whether an update is running.
+      const start = async (attempt) => {
+        let data;
+        try { data = unwrap(await emit('getPnmAssetUpdateLog')); } catch (_) {
+          if (attempt < 5) setTimeout(() => start(attempt + 1), 1000); else { button.disabled = false; clear.disabled = false; }
+          return;
+        }
+        renderLogs(data);
+        if (data && data.running) { showRunning(data.startedAt); watch(); } else { await refreshSize(); button.disabled = false; clear.disabled = false; }
+      };
+      button.disabled = true; clear.disabled = true;
+      start(0);
     })();

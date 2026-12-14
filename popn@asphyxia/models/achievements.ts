@@ -130,6 +130,12 @@ export interface AchievementsUsaneko extends Achievements {
   neko_stamp: NeonNeko[];
   basket_id: number;
   baskets: Basket[];
+
+  navi?: { [navi_id: string]: number };     // NAVI-kun friendship
+
+  // High Cheers
+  ex_info?: { [music_num: string]: { point: number; ex_gauge_lv: number[]; clear_lv: number[] } };
+  ensta?: { serial_code: string; checked: boolean }[];
 }
 
 interface Team {

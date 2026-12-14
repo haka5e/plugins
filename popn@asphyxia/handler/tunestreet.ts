@@ -1,3 +1,5 @@
+// Node's Buffer, declared here because the developer mode (--dev) type-checks plugins without the Node typings.
+declare const Buffer: any;
 import { AchievementsTuneStreet } from "../models/achievements";
 import { Params, Profile } from "../models/common";
 import * as utils from "./utils";
@@ -63,7 +65,7 @@ export const getProfile = async (refid: string, name?: string) => {
 
     let binary_profile = Array(2892).fill(0);
     let name_binary = U.EncodeString(profile.name, 'shift_jis');
-    for (let i = 0; i < name_binary.length || i < 12; i++) {
+    for (let i = 0; i < Math.min(name_binary.length, 12); i++) {
         binary_profile[i] = name_binary[i];
     }
 
@@ -107,7 +109,7 @@ export const getProfile = async (refid: string, name?: string) => {
     binary_profile[16] = _.get(params, `params.medal_and_friend`, 0) & 0xFF;
 
     let friendIdBinary = U.EncodeString(profile.friendId, 'shift_jis');
-    for (let i = 0; i < friendIdBinary.length || i < 12; i++) {
+    for (let i = 0; i < Math.min(friendIdBinary.length, 12); i++) {
         binary_profile[17 + i] = friendIdBinary[i];
     }
 
@@ -118,7 +120,7 @@ export const getProfile = async (refid: string, name?: string) => {
     // binary_profile[34] = customize_medal_max
     // binary_profile[35] = customize_friend_no
     // binary_profile[36] = customize_friend_winlose
-    // binary_profile[37] = read_news_no_max
+    binary_profile[37] = _.get(params, `params.read_news`, 0) & 0xFF;
     binary_profile[38] = _.get(params, `params.skin_tex_note`, 0) & 0xFF;
     binary_profile[39] = _.get(params, `params.skin_tex_cmn`, 0) & 0xFF;
     binary_profile[40] = _.get(params, `params.skin_sd_bgm`, 0) & 0xFF;
@@ -127,16 +129,17 @@ export const getProfile = async (refid: string, name?: string) => {
     binary_profile[45] = (_.get(params, `params.option`, 0) >> 8) & 0xFF;
     binary_profile[46] = (_.get(params, `params.option`, 0) >> 16) & 0xFF;
     binary_profile[47] = (_.get(params, `params.option`, 0) >> 24) & 0xFF;
-    // binary_profile[48] = jubeatcollabo
+    binary_profile[48] = _.get(params, `params.jubeat_collabo`, 0) & 0xFF;
+    binary_profile[49] = (_.get(params, `params.jubeat_collabo`, 0) >> 8) & 0xFF;
     // binary_profile[52] = color_3p_flag
-    binary_profile[60] = _.get(params, `params.chara`, 0) & 0xFF;
-    binary_profile[61] = (_.get(params, `params.chara`, 0) >> 8) & 0xFF;
+    binary_profile[60] = _.get(params, `params.chara`, -1) & 0xFF;
+    binary_profile[61] = (_.get(params, `params.chara`, -1) >> 8) & 0xFF;
     binary_profile[62] = _.get(params, `params.music`, 0) & 0xFF;
     binary_profile[63] = (_.get(params, `params.music`, 0) >> 8) & 0xFF;
     binary_profile[64] = _.get(params, `params.sheet`, 0) & 0xFF;
     binary_profile[65] = _.get(params, `params.category`, 0) & 0xFF;
-    // binary_profile[66] = norma_point
-    // binary_profile[67] = rivals.rivals.length; // TODO: implements rivals
+    binary_profile[66] = _.get(params, `params.norma_point`, 0) & 0xFF;
+    binary_profile[67] = (_.get(params, `params.norma_point`, 0) >> 8) & 0xFF;
     // binary_profile[2208 -> 2351] = ir
     // binary_profile[2352 -> 2892] = netvs
 
@@ -151,7 +154,7 @@ export const getProfile = async (refid: string, name?: string) => {
         const music = parseInt(keyData[0], 10);
         const sheet = parseInt(keyData[1], 10);
 
-        if (music > GAME_MAX_MUSIC_ID) {
+        if (music < 0 || music >= GAME_MAX_MUSIC_ID) {
             continue;
         }
         if (sheet == 0) {
@@ -215,8 +218,10 @@ export const getProfile = async (refid: string, name?: string) => {
     town[2] = (tp >> 16) & 0xFF
     town[3] = (tp >> 24) & 0xFF
 
+    // bought_flg[0] holds the town mode songs; with "Unlock all songs" every one is sent as bought
+    const forceUnlock = U.GetConfig("enable_force_unlock");
     for (let i = 0; i < 3; i++) {
-        const value = achievements.bought_flg[i] || 0;
+        const value = (i == 0 && forceUnlock) ? 0xFFFFFFFF : (achievements.bought_flg[i] || 0);
         town[(i * 4) + 4] = value & 0xFF
         town[(i * 4) + 4 + 1] = (value >> 8) & 0xFF
         town[(i * 4) + 4 + 2] = (value >> 16) & 0xFF
@@ -247,7 +252,7 @@ export const getProfile = async (refid: string, name?: string) => {
 
     for (let applyIdx = 0; applyIdx < achievements.apply.length; applyIdx++) {
         let apply_name = U.EncodeString(achievements.apply[applyIdx], 'shift_jis');
-        for (let i = 0; i < apply_name.length || i < 12; i++) {
+        for (let i = 0; i < Math.min(apply_name.length, 12); i++) {
             const index = applyIdx * 13 + i + 141;
             town[index] = apply_name[i];
         }
@@ -277,15 +282,15 @@ export const map = async (req: EamuseInfo, data: any, send: EamuseSend): Promise
         // Check if friend exists
         let friend = await DB.FindOne<Profile>(null, { collection: 'profile', friendId });
         if(friend != undefined && friend != null) {
-            // Check if friend has tunestreet town mode data
-            const achievements = await DB.Find<AchievementsTuneStreet>(null, { collection: 'achievements', version: 'v19' });
-            if(achievements != undefined && achievements != null) {
+            // Check if this friend has tunestreet town mode data
+            const town = await DB.FindOne<AchievementsTuneStreet>(friend.__refid, { collection: 'achievements', version: 'v19' });
+            if(town != undefined && town != null) {
                 refid = friend.__refid;
-                isRandom == 0;
+                isRandom = 0;
             }
         }
     }
-    if (isRandom == 1) {
+    if (isRandom == 1 && friends.length > 0) {
         // Pick a random refid from players having tunestreet data
         refid = friends[Math.floor(Math.random() * friends.length)].__refid
     }
@@ -319,8 +324,8 @@ const formatMap = async (refid: string) => {
     const achievements = <AchievementsTuneStreet>await utils.readAchievements(refid, version, defaultAchievements);
 
     let map = Array(180);
-    map[0] = _.get(params, `params.chara`, 0) & 0xFF
-    map[1] = (_.get(params, `params.chara`, 0) >> 8) & 0xFF
+    map[0] = _.get(params, `params.chara`, -1) & 0xFF
+    map[1] = (_.get(params, `params.chara`, -1) >> 8) & 0xFF
 
     // Building data
     for (let i = 0; i <= 7; i++) {
@@ -333,13 +338,14 @@ const formatMap = async (refid: string) => {
         }
     }
     // Friend ID
-    for (let i = 0; i < profile.friendId.length || i < 12; i++) {
-        map[106 + i] = profile.friendId[i];
+    const friendIdBinary = U.EncodeString(profile.friendId, 'shift_jis');
+    for (let i = 0; i < Math.min(friendIdBinary.length, 12); i++) {
+        map[106 + i] = friendIdBinary[i];
     }
 
     // Player Name
     let name_binary = U.EncodeString(profile.name, 'shift_jis');
-    for (let i = 0; i < name_binary.length || i < 12; i++) {
+    for (let i = 0; i < Math.min(name_binary.length, 12); i++) {
         map[i + 119] = name_binary[i];
     }
     // map[132] = message
@@ -358,7 +364,7 @@ const formatMap = async (refid: string) => {
         const music = parseInt(keyData[0], 10);
         const sheet = parseInt(keyData[1], 10);
 
-        if (music > GAME_MAX_MUSIC_ID || sheet == 0 || sheet == 7 || sheet == 8) {
+        if (music < 0 || music >= GAME_MAX_MUSIC_ID || sheet == 0 || sheet == 7 || sheet == 8) {
             continue;
         }
 
@@ -421,6 +427,7 @@ const __format_flags_for_score = (sheet: number, clear_type: number) => {
         900: 2,
         1000: 2,
         1100: 3,
+        1200: 1,    // High Cheers' LONG POP off clear: a clear
     }[clear_type] || 0;
     return (flags << shift) | playedflag
 }
@@ -434,19 +441,18 @@ export const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promi
 
     const params = await utils.readParams(refid, version);
 
-    params.params['tp'] = parseInt($(data).attr()['tp']);
-    params.params['play_mode'] = parseInt($(data).attr()['play_mode']);
-    params.params['chara'] = parseInt($(data).attr()['chara_num']);
-    params.params['option'] = parseInt($(data).attr()['option']);
-    params.params['last_play_flag'] = parseInt($(data).attr()['last_play_flag']);
-    params.params['medal_and_friend'] = parseInt($(data).attr()['medal_and_friend']);
-    params.params['music'] = parseInt($(data).attr()['music_num']);
-    params.params['sheet'] = parseInt($(data).attr()['sheet_num']);
-    params.params['category'] = parseInt($(data).attr()['category_num']);
-    params.params['skin_sd_bgm'] = parseInt($(data).attr()['skin_sd_bgm']);
-    params.params['skin_sd_se'] = parseInt($(data).attr()['skin_sd_se']);
-    params.params['skin_tex_cmn'] = parseInt($(data).attr()['skin_tex_cmn']);
-    params.params['skin_tex_note'] = parseInt($(data).attr()['skin_tex_note']);
+    // only the attributes the game sent (a missing one was saved as NaN and came back as 0)
+    const attrs = $(data).attr();
+    const fields = {
+        tp: 'tp', play_mode: 'play_mode', chara: 'chara_num', option: 'option', last_play_flag: 'last_play_flag',
+        medal_and_friend: 'medal_and_friend', music: 'music_num', sheet: 'sheet_num', category: 'category_num',
+        skin_sd_bgm: 'skin_sd_bgm', skin_sd_se: 'skin_sd_se', skin_tex_cmn: 'skin_tex_cmn', skin_tex_note: 'skin_tex_note',
+        read_news: 'read_news_no_max', jubeat_collabo: 'jubeat_collabo', norma_point: 'norma_point',
+    };
+    for (const field in fields) {
+        const value = parseInt(attrs[fields[field]], 10);
+        if (!isNaN(value)) params.params[field] = value;
+    }
 
     await utils.writeParams(refid, version, params);
 
@@ -462,7 +468,7 @@ export const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promi
             continue;
         }
 
-        if (params.params['play_mode'] == 4) {
+        if (params.params['play_mode'] == 4 || params.params['play_mode'] == 15) {
             if ([2, 6, 7].indexOf(sheet) != -1) {
                 continue;
             }
@@ -513,35 +519,47 @@ export const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promi
             scoresData.scores[key] = {
                 score,
                 cnt: 1,
-                clear_type
+                clear_type: clear_type || 0
             };
         } else {
             scoresData.scores[key] = {
                 score: Math.max(score, scoresData.scores[key].score),
                 cnt: scoresData.scores[key].cnt + 1,
-                clear_type: Math.max(clear_type, scoresData.scores[key].clear_type || 0)
+                clear_type: Math.max(clear_type || 0, scoresData.scores[key].clear_type || 0)
             };
         }
     }
 
-    utils.writeScores(refid, version, scoresData);
+    await utils.writeScores(refid, version, scoresData);
 
     // Town mode save
     const town = $(data).element('town');
     if (town != undefined && town != null) {
         const achievements = <AchievementsTuneStreet>await utils.readAchievements(refid, version, defaultAchievements);
+        const t = town.attr();
+        const list = (name: string): number[] | undefined =>
+            (typeof t[name] == 'string' && t[name].length) ? t[name].split(',').map(Number) : undefined;
         for (let i = 0; i <= 5; i++) {
-            achievements.apply[i] = town.attr()[`apply_gpmid_${i}`];
+            if (t[`apply_gpmid_${i}`] !== undefined) achievements.apply[i] = t[`apply_gpmid_${i}`];
         }
         for (let i = 0; i <= 7; i++) {
-            achievements.building[i] = town.attr()[`building_${i}`].split(',').map(Number);
+            const b = list(`building_${i}`);
+            if (b) achievements.building[i] = b;
         }
-        achievements.bought_flg = town.attr()[`bought_flg`].split(',').map(Number);
-        achievements.build_flg = town.attr()[`build_flg`].split(',').map(Number);
-        achievements.chara_flg = town.attr()[`chara_flg`].split(',').map(Number);
-        achievements.event_flg = town.attr()[`event_flg`].split(',').map(Number);
-        achievements.base = town.attr()[`base`].split(',').map(Number);
-        achievements.play_type = parseInt(town.attr()['play_type'], 10);
+        const bought = list('bought_flg');
+        if (bought && bought.length == 3) {
+            if (U.GetConfig("enable_force_unlock")) {
+                // keep what the player really bought, not the forced unlock the game echoes back
+                bought[0] = (achievements.bought_flg || [])[0] || 0;
+            }
+            achievements.bought_flg = bought;
+        }
+        for (const name of ['build_flg', 'chara_flg', 'event_flg', 'base']) {
+            const v = list(name);
+            if (v) achievements[name] = v;
+        }
+        const playType = parseInt(t['play_type'], 10);
+        if (!isNaN(playType)) achievements.play_type = playType;
         await utils.writeAchievements(refid, version, achievements);
     }
 

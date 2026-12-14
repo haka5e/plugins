@@ -1,5 +1,10 @@
+// BigInt, declared here because the developer mode (--dev) type-checks plugins against an older library.
+declare const BigInt: any;
+// Node's Buffer, declared here because the developer mode (--dev) type-checks plugins without the Node typings.
+declare const Buffer: any;
 import { ExtraData } from "../models/common";
 import * as utils from "./utils";
+import * as stats from "./stats";
 
 /**
  * Handler for getting the current state of the game (phase, good prices, etc...)
@@ -7,9 +12,9 @@ import * as utils from "./utils";
 export const getInfo = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> => {
     const result = {
         ir_phase: K.ITEM('s32', 0),
-        music_open_phase: K.ITEM('s32', 8),
+        music_open_phase: K.ITEM('s32', 9),     // 9 = phase MAX (all songs)
         collabo_phase: K.ITEM('s32', 8),
-        personal_event_phase: K.ITEM('s32', 10),
+        personal_event_phase: K.ITEM('s32', eventPhase()),
         shop_event_phase: K.ITEM('s32', 6),
         netvs_phase: K.ITEM('s32', 0),
         card_phase: K.ITEM('s32', 9),
@@ -19,8 +24,8 @@ export const getInfo = async (req: EamuseInfo, data: any, send: EamuseSend): Pro
         l_matching_sec: K.ITEM('s32', 60),
         is_check_cpu: K.ITEM('s32', 0),
         week_no: K.ITEM('s32', 0),
-        sel_ranking: K.ARRAY('s16', Array(10).fill(-1)),
-        up_ranking: K.ARRAY('s16', Array(10).fill(-1)),
+        sel_ranking: K.ARRAY('s16', stats.pad(await stats.hitChart(version, 10, GAME_MAX_MUSIC_ID - 1), 10)),
+        up_ranking: K.ARRAY('s16', stats.pad(await stats.recentChart(version, 10, 7, GAME_MAX_MUSIC_ID - 1), 10)),
     };
 
     return send.object(result);
@@ -56,6 +61,7 @@ export const read = async (req: EamuseInfo, data: any, send: EamuseSend): Promis
 export const getProfile = async (refid: string, name?: string) => {
     const profile = await utils.readProfile(refid);
     const rivals = await utils.readRivals(refid);
+    const play = stats.view(await stats.readStats(refid, version), 3);
 
     if (name && name.length > 0) {
         profile.name = name;
@@ -89,11 +95,10 @@ export const getProfile = async (refid: string, name?: string) => {
             clear_medal_sub: K.ARRAY('u8', clear_medal_sub),
             active_fr_num: K.ITEM('u8', rivals.rivals.length),
 
-            // TODO: replace with real data
-            total_play_cnt: K.ITEM('s32', 100),
-            today_play_cnt: K.ITEM('s16', 50),
-            consecutive_days: K.ITEM('s16', 365),
-            latest_music: K.ARRAY('s16', [-1, -1, -1]),
+            total_play_cnt: K.ITEM('s32', play.total),
+            today_play_cnt: K.ITEM('s16', play.today),
+            consecutive_days: K.ITEM('s16', play.consecutive),
+            latest_music: K.ARRAY('s16', play.latest),
         },
         netvs: {
             rank_point: K.ITEM('s32', 0),
@@ -188,11 +193,13 @@ export const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promi
 
     for (const scoreData of $(data).elements('stage')) {
         const music = scoreData.number('no', -1);
-        const sheet = scoreData.number('sheet');
+        const sheet = scoreData.number('sheet', -1);
+        if (music < 0 || [0, 1, 2, 3].indexOf(sheet) < 0) continue;
         const clear_type = {
             1: 100,
             2: 200,
             3: 300,
+            4: 400,     // easy clear
             5: 500,
             6: 600,
             7: 700,
@@ -209,24 +216,37 @@ export const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promi
             scoresData.scores[key] = {
                 score,
                 cnt: 1,
-                clear_type
+                clear_type: clear_type || 0
             };
         } else {
             scoresData.scores[key] = {
                 score: Math.max(score, scoresData.scores[key].score),
                 cnt: scoresData.scores[key].cnt + 1,
-                clear_type: Math.max(clear_type, scoresData.scores[key].clear_type || 0)
+                clear_type: Math.max(clear_type || 0, scoresData.scores[key].clear_type || 0)
             };
         }
     }
 
-    utils.writeScores(refid, version, scoresData);
+    await utils.writeScores(refid, version, scoresData);
+
+    await stats.recordMusic(refid, version, $(data).elements('stage').filter(s => [0, 1, 2, 3].indexOf(s.number('sheet', -1)) >= 0).map(s => s.number('no', -1)));
+    await stats.recordCredit(refid, version, params.params.chara);
 
     const profile = await utils.readProfile(refid);
 
+    const avatar = (k: string, i: number) => { const v = _.get(params, `params.${k}`, 0); return (_.isArray(v) ? v[i] : v) || 0; };
     const result = {
         pref: K.ITEM('s8', -1),
-        name: K.ITEM('str', profile.name)
+        name: K.ITEM('str', profile.name),
+        get_coupon_cnt: K.ITEM('s8', -1),
+        chara: K.ITEM('s16', _.defaultTo(params.params.chara, -1)),
+        hair: K.ITEM('u8', avatar('hair', 0)),
+        face: K.ITEM('u8', avatar('face', 0)),
+        body: K.ITEM('u8', avatar('body', 0)),
+        effect: K.ITEM('u8', avatar('effect', 0)),
+        object: K.ITEM('u8', avatar('object', 0)),
+        comment_1: K.ITEM('u8', avatar('comment', 0)),
+        comment_2: K.ITEM('u8', avatar('comment', 1)),
     }
 
     send.object(result);
@@ -237,6 +257,7 @@ export const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promi
  */
 export const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any> => {
     const refid = $(data).attr()['ref_id'];
+    if (!refid) return send.deny();
     const rivals = await utils.readRivals(refid);
     let result = {
         friend: []
@@ -246,13 +267,13 @@ export const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Prom
         const profile = await utils.readProfile(rival);
         const params = await utils.readParams(rival, version);
 
-        const scores = await getScores(rival);
+        const scores = await getScores(rival, true);
 
         result.friend.push({
             open: K.ITEM('s8', 1),
             g_pm_id: K.ITEM('str', profile.friendId),
             name: K.ITEM('str', profile.name),
-            chara: K.ITEM('s16', params.params.chara || -1),
+            chara: K.ITEM('s16', _.defaultTo(params.params.chara, -1)),
             hair: K.ITEM('u8', params.params.hair || 0),
             face: K.ITEM('u8', params.params.face || 0),
             body: K.ITEM('u8', params.params.body || 0),
@@ -271,11 +292,12 @@ export const friend = async (req: EamuseInfo, data: any, send: EamuseSend): Prom
  * Read the user scores and format them
  * @param refid ID of the user
  */
-const getScores = async (refid: string) => {
+const getScores = async (refid: string, forFriend: boolean = false) => {
     let hiscore_array = Array(Math.floor((((GAME_MAX_MUSIC_ID * 4) * 17) + 7) / 8)).fill(0);
     let clear_medal = Array(GAME_MAX_MUSIC_ID).fill(0);
 
-    const scoresData = await utils.readScores(refid, version);
+    // a rival's records of this version only (score sharing applies to the player's own records)
+    const scoresData = await utils.readScores(refid, version, forFriend);
     const playCount = new Map();
     for (const key in scoresData.scores) {
         const keyData = key.split(':');
@@ -283,7 +305,7 @@ const getScores = async (refid: string) => {
         const music = parseInt(keyData[0], 10);
         const sheet = parseInt(keyData[1], 10);
 
-        if (music > GAME_MAX_MUSIC_ID) {
+        if (music < 0 || music >= GAME_MAX_MUSIC_ID) {
             continue;
         }
         if ([0, 1, 2, 3].indexOf(sheet) == -1) {
@@ -302,6 +324,7 @@ const getScores = async (refid: string) => {
             900: 10,
             1000: 11,
             1100: 15,
+            1200: 5,    // High Cheers' LONG POP off clear, shown as a clear like the EASY clear
         }[score.clear_type] || 0;
         clear_medal[music] = clear_medal[music] | (medal << (sheet * 4));
 
@@ -326,6 +349,21 @@ const getScores = async (refid: string) => {
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 const version: string = 'v21';
+
+/**
+ * personal_event_phase from the "Sunny Park event" setting: 1-3 Pop'n Walker, 6/8/9/10 Wai Wai Pop'n Zoo
+ * (4, 5 and 7 repeat other phases). Only one event runs at a time.
+ */
+const EVENT_PHASES: { [option: string]: number } = {
+    "Pop'n Walker - Phase 1": 1,
+    "Pop'n Walker - Phase 2": 2,
+    "Pop'n Walker - Phase 3": 3,
+    "Wai Wai Pop'n Zoo - Phase 1 (Elephant)": 6,
+    "Wai Wai Pop'n Zoo - Phase 2 (Dog)": 8,
+    "Wai Wai Pop'n Zoo - Phase 3 (Alpaca)": 9,
+    "Wai Wai Pop'n Zoo - Phase 4 (Cow)": 10,
+};
+const eventPhase = (): number => EVENT_PHASES[U.GetConfig("sunny_event")] || 10;
 const GAME_MAX_MUSIC_ID = 1350;
 
 const extraData: ExtraData = {
@@ -355,6 +393,12 @@ const extraData: ExtraData = {
     music_list__2: { type: 's32', path: 'zoo', default: [0, 0], isArray: true },
     today_play_flag: { type: 's8', path: 'zoo', default: [0, 0, 0, 0], isArray: true },
 
+    // Pop'n Walker progress (where the player stands on the map, points, what was walked and found)
+    pos: { type: 's16', path: 'personal_event', default: [0, 0], isArray: true },
+    point__3: { type: 's16', path: 'personal_event', default: 0 },
+    walk_data: { type: 'u32', path: 'personal_event', default: Array(128).fill(0), isArray: true },
+    event_data: { type: 'u32', path: 'personal_event', default: [0, 0, 0, 0], isArray: true },
+
     hair: { type: 'u8', path: 'avatar', pathSrc: '', default: 0 },
     face: { type: 'u8', path: 'avatar', pathSrc: '', default: 0 },
     body: { type: 'u8', path: 'avatar', pathSrc: '', default: 0 },
@@ -376,6 +420,7 @@ const extraData: ExtraData = {
     get_object__1: { type: 's32', path: 'avatar_add', default: [0, 0], isArray: true },
     get_comment_over__1: { type: 's32', path: 'avatar_add', default: [0, 0], isArray: true },
     get_comment_under__1: { type: 's32', path: 'avatar_add', default: [0, 0], isArray: true },
+    new_hair: { type: 's32', path: 'avatar_add', default: [0, 0], isArray: true },
     new_face: { type: 's32', path: 'avatar_add', default: [0, 0], isArray: true },
     new_body: { type: 's32', path: 'avatar_add', default: [0, 0], isArray: true },
     new_effect: { type: 's32', path: 'avatar_add', default: [0, 0], isArray: true },

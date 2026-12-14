@@ -1,0 +1,258 @@
+//-
+  High Cheers play options of one card (handler/options.ts, editor in play-options.js):
+  the profile options, and the options the card saved per chart.
+
+div
+  .card
+    .card-header
+      p.card-header-title
+        span.icon
+          i.mdi.mdi-tune
+        | High Cheers play options
+    .card-content
+      p.mb-4.has-text-grey
+        | Profile options apply to every song. A chart with its own saved options uses those instead. Changes apply from the next login.
+      #popn-po-status.notification.is-hidden
+      .tabs
+        ul
+          li.is-active(data-po-tab="profile")
+            a Profile
+          li(data-po-tab="charts")
+            a#popn-po-charts-tab Per chart
+      #popn-po-profile
+        #popn-po-profile-editor
+        .po-bar
+          span.po-note#popn-po-profile-note
+          button.button.is-light#popn-po-profile-reset(type="button" disabled) Revert
+          button.button.is-link#popn-po-profile-save(type="button" disabled) Save
+      #popn-po-charts.is-hidden
+        .po-toolbar
+          input#popn-po-search(type="search" placeholder="Search songs")
+          .po-seg.is-small#popn-po-sheet-filter
+          span.po-filter
+            | Lv
+            input#popn-po-lv-min(type="number" min="1" max="99" placeholder="min")
+            | -
+            input#popn-po-lv-max(type="number" min="1" max="99" placeholder="max")
+          button.button.is-small.is-danger.is-light#popn-po-delete-picked(type="button" disabled) Delete selected
+          button.button.is-small.is-light#popn-po-delete-all(type="button") Delete all
+        #popn-po-chart-list
+        .po-pager
+          span.po-count#popn-po-count
+          nav.pagination.is-small#popn-po-pages(role="navigation" aria-label="pagination")
+          span.po-filter
+            | Per page
+            select#popn-po-per-page
+              option(value="50") 50
+              option(value="100") 100
+              option(value="200") 200
+      .modal#popn-po-modal
+        .modal-background
+        .modal-card.po-modal-card
+          header.modal-card-head
+            div.modal-card-title
+              p.po-song#popn-po-modal-title
+              p#popn-po-modal-sheet
+            button.delete#popn-po-modal-close(type="button" aria-label="close")
+          section.modal-card-body
+            p.help.mb-3#popn-po-modal-note
+            #popn-po-modal-editor
+          footer.modal-card-foot(style="justify-content: space-between")
+            button.button.is-danger.is-light#popn-po-modal-delete(type="button") Delete this chart's options
+            div
+              button.button.is-light#popn-po-modal-cancel(type="button") Close
+              button.button.is-link#popn-po-modal-save(type="button") Save
+  script(src="static/play-options.js")
+  script.
+    (() => {
+      if (window.popnPlayOptionsLoaded) return;
+      window.popnPlayOptionsLoaded = true;
+      const { call, editor, summary, el } = window.PopnOptions;
+      const refid = !{JSON.stringify(refid)};
+      const $ = (id) => document.getElementById(id);
+      const status = $('popn-po-status');
+      const say = (text, kind) => { status.className = 'notification ' + kind; status.textContent = text; if (kind === 'is-success') setTimeout(() => { status.className = 'notification is-hidden'; }, 2500); };
+      const SHEETS = ['EASY', 'NORMAL', 'HYPER', 'EX'];
+      const clean = (text) => String(text || '').replace(/\[\/?c[^\]]*\]/g, '');
+      let fields = [], defaults = {}, catalog = new Map(), profileEditor = null, charts = [], picked = new Set(), editing = null;
+      // list filters and order
+      const sheetsShown = new Set([0, 1, 2, 3]);
+      let sortKey = 'song', sortDir = 1, pageNo = 1;
+
+      // tabs
+      document.querySelectorAll('[data-po-tab]').forEach((tab) => tab.addEventListener('click', () => {
+        document.querySelectorAll('[data-po-tab]').forEach((t) => t.classList.toggle('is-active', t === tab));
+        $('popn-po-profile').classList.toggle('is-hidden', tab.dataset.poTab !== 'profile');
+        $('popn-po-charts').classList.toggle('is-hidden', tab.dataset.poTab !== 'charts');
+      }));
+
+      // profile options
+      const loadProfile = () => call('pnmGetProfileOptions', { refid }).then((data) => {
+        if (!data.ok) { say('Could not read the options.', 'is-danger'); return; }
+        profileEditor = editor($('popn-po-profile-editor'), fields, data.profile, { saved: data.saved });
+        $('popn-po-profile-note').textContent = data.saved.length < fields.length ? '"default" marks options the game has not saved yet.' : '';
+        $('popn-po-profile-save').disabled = true; $('popn-po-profile-reset').disabled = true;
+        profileEditor.onChange((changed) => { $('popn-po-profile-save').disabled = !changed; $('popn-po-profile-reset').disabled = !changed; });
+      });
+      $('popn-po-profile-save').addEventListener('click', () => call('pnmSaveProfileOptions', { refid, values: profileEditor.values() }).then((data) => {
+        if (data.ok) { say('Profile options saved.', 'is-success'); loadProfile(); } else say('Could not save.', 'is-danger');
+      }));
+      $('popn-po-profile-reset').addEventListener('click', loadProfile);
+
+      // options per chart
+      const song = (chart) => catalog.get(chart.music) || {};
+      const levelOf = (chart) => { const info = song(chart); return Array.isArray(info.levels) ? Number(info.levels[chart.sheet]) || 0 : 0; };
+      const title = (chart) => clean(song(chart).title) || ('Song ' + chart.music);
+      const ORDER = {
+        song: (a, b) => title(a).localeCompare(title(b), 'ja') || a.sheet - b.sheet,
+        chart: (a, b) => a.sheet - b.sheet || title(a).localeCompare(title(b), 'ja'),
+        level: (a, b) => levelOf(a) - levelOf(b) || a.sheet - b.sheet || title(a).localeCompare(title(b), 'ja'),
+        speed: (a, b) => (Number(a.options.hispeed) || 0) - (Number(b.options.hispeed) || 0) || title(a).localeCompare(title(b), 'ja'),
+      };
+      const sheetFilter = $('popn-po-sheet-filter');
+      SHEETS.forEach((name, sheet) => {
+        const button = el('button', 'is-on', name); button.type = 'button';
+        button.addEventListener('click', () => {
+          sheetsShown.has(sheet) ? sheetsShown.delete(sheet) : sheetsShown.add(sheet);
+          button.classList.toggle('is-on', sheetsShown.has(sheet));
+          pageNo = 1; renderCharts();
+        });
+        sheetFilter.appendChild(button);
+      });
+      const renderCharts = () => {
+        const list = $('popn-po-chart-list');
+        const query = $('popn-po-search').value.trim().toLowerCase();
+        const lvMin = Number($('popn-po-lv-min').value) || 0, lvMax = Number($('popn-po-lv-max').value) || 0;
+        $('popn-po-charts-tab').textContent = 'Per chart (' + charts.length + ')';
+        list.innerHTML = '';
+        if (!charts.length) { $('popn-po-count').textContent = ''; renderPages(1); list.appendChild(el('p', 'po-empty', 'No chart has its own options. They appear here when you save options for a chart in the game.')); return; }
+        const filtered = charts.filter((chart) => {
+          if (!sheetsShown.has(chart.sheet)) return false;
+          const level = levelOf(chart);
+          if ((lvMin && level < lvMin) || (lvMax && level > lvMax)) return false;
+          return !query || [song(chart).title, song(chart).genre, song(chart).artist].some((t) => clean(t).toLowerCase().includes(query));
+        }).sort((a, b) => ORDER[sortKey](a, b) * sortDir);
+        const perPage = Number($('popn-po-per-page').value) || 50;
+        const pages = Math.max(1, Math.ceil(filtered.length / perPage));
+        pageNo = Math.min(Math.max(1, pageNo), pages);
+        const shown = filtered.slice((pageNo - 1) * perPage, pageNo * perPage);
+        $('popn-po-count').textContent = filtered.length
+          ? (filtered.length === charts.length ? '' : filtered.length + ' of ' + charts.length + ' charts, ') + 'showing ' + ((pageNo - 1) * perPage + 1) + '-' + ((pageNo - 1) * perPage + shown.length)
+          : '';
+        renderPages(pages);
+        const table = el('table', 'po-table');
+        const head = el('tr');
+        const all = el('input'); all.type = 'checkbox';
+        all.checked = shown.length > 0 && shown.every((chart) => picked.has(chart.key));
+        all.addEventListener('change', () => { shown.forEach((chart) => (all.checked ? picked.add(chart.key) : picked.delete(chart.key))); renderCharts(); });
+        const th = (text) => el('th', '', text);
+        const sortable = (text, key, tip) => {
+          const cell = el('th', 'is-sortable' + (sortKey === key ? ' is-sorted' : ''), text + (sortKey === key ? (sortDir > 0 ? ' ▲' : ' ▼') : ''));
+          if (tip) cell.title = tip;
+          cell.addEventListener('click', () => { if (sortKey === key) sortDir = -sortDir; else { sortKey = key; sortDir = 1; } pageNo = 1; renderCharts(); });
+          return cell;
+        };
+        const first = el('th'); first.appendChild(all);
+        head.append(first, sortable('Song', 'song'), sortable('Chart', 'chart'), sortable('Difficulty', 'level'), sortable('Options', 'speed', 'Sorts by HI-SPEED'), th(''));
+        table.appendChild(head);
+        for (const chart of shown) {
+          const info = song(chart);
+          const row = el('tr');
+          const box = el('input'); box.type = 'checkbox'; box.checked = picked.has(chart.key);
+          box.addEventListener('change', () => { box.checked ? picked.add(chart.key) : picked.delete(chart.key); updatePicked(); });
+          const pick = el('td'); pick.appendChild(box);
+          const name = el('td'); const songName = el('div', 'po-song', title(chart));
+          if (chart.from === 'v28') songName.appendChild(el('span', 'po-from', 'Jam&Fizz'));
+          songName.appendChild(el('small', '', clean(info.genre)));
+          name.appendChild(songName);
+          const sheet = el('td'); sheet.appendChild(el('span', 'po-sheet s' + chart.sheet, SHEETS[chart.sheet]));
+          const difficulty = el('td', 'po-level', levelOf(chart) ? String(levelOf(chart)) : '-');
+          const chips = el('td');
+          for (const chip of summary(fields, chart.options, defaults)) chips.appendChild(el('span', 'po-chip' + (chip.speed ? ' is-speed' : ''), chip.text));
+          const action = el('td'); const edit = el('button', 'button is-small is-light', 'Edit'); edit.type = 'button';
+          edit.addEventListener('click', () => openChart(chart));
+          action.appendChild(edit);
+          row.append(pick, name, sheet, difficulty, chips, action);
+          table.appendChild(row);
+        }
+        list.appendChild(table);
+        if (!shown.length) list.appendChild(el('p', 'po-empty', 'No matching songs.'));
+        updatePicked();
+      };
+      const renderPages = (pages) => {
+        const nav = $('popn-po-pages');
+        nav.innerHTML = '';
+        if (pages <= 1) return;
+        const go = (n) => { pageNo = n; renderCharts(); $('popn-po-chart-list').scrollIntoView({ block: 'nearest' }); };
+        const previous = el('a', 'pagination-previous', 'Previous'); const next = el('a', 'pagination-next', 'Next');
+        if (pageNo <= 1) previous.setAttribute('disabled', ''); else previous.addEventListener('click', () => go(pageNo - 1));
+        if (pageNo >= pages) next.setAttribute('disabled', ''); else next.addEventListener('click', () => go(pageNo + 1));
+        const list = el('ul', 'pagination-list');
+        const numbers = [...new Set([1, pages, pageNo - 2, pageNo - 1, pageNo, pageNo + 1, pageNo + 2])].filter((n) => n >= 1 && n <= pages).sort((a, b) => a - b);
+        numbers.forEach((n, index) => {
+          if (index && n - numbers[index - 1] > 1) { const gap = el('li'); gap.appendChild(el('span', 'pagination-ellipsis', '…')); list.appendChild(gap); }
+          const item = el('li'); const link = el('a', 'pagination-link' + (n === pageNo ? ' is-current' : ''), String(n));
+          link.addEventListener('click', () => go(n));
+          item.appendChild(link); list.appendChild(item);
+        });
+        nav.append(previous, next, list);
+      };
+      const updatePicked = () => { $('popn-po-delete-picked').disabled = !picked.size; $('popn-po-delete-picked').textContent = picked.size ? 'Delete ' + picked.size + ' selected' : 'Delete selected'; };
+      const loadCharts = () => call('pnmListChartOptions', { refid }).then((data) => {
+        if (!data.ok) { say('Could not read the per chart options.', 'is-danger'); return; }
+        charts = data.charts.map((chart) => Object.assign(chart, { key: chart.from + ':' + chart.music + ':' + chart.sheet }));
+        picked = new Set([...picked].filter((key) => charts.some((chart) => chart.key === key)));
+        renderCharts();
+      });
+      ['popn-po-search', 'popn-po-lv-min', 'popn-po-lv-max'].forEach((id) => $(id).addEventListener('input', () => { pageNo = 1; renderCharts(); }));
+      $('popn-po-per-page').addEventListener('change', () => { pageNo = 1; renderCharts(); });
+      const remove = (payload, question) => {
+        if (!confirm(question)) return;
+        call('pnmClearChartOptions', Object.assign({ refid }, payload)).then((data) => {
+          if (data.ok) { say('Deleted the options of ' + data.changed + ' chart(s). They use the profile options now.', 'is-success'); closeChart(); loadCharts(); } else say('Could not delete.', 'is-danger');
+        });
+      };
+      $('popn-po-delete-picked').addEventListener('click', () => {
+        const list = charts.filter((chart) => picked.has(chart.key));
+        remove({ charts: list.map(({ music, sheet, from }) => ({ music, sheet, from })) }, 'Delete the options of ' + list.length + ' selected chart(s)? This cannot be undone.');
+      });
+      $('popn-po-delete-all').addEventListener('click', () => remove({ all: true }, 'Delete all per chart options? This cannot be undone.'));
+
+      // one chart in a dialog
+      let chartEditor = null;
+      const openChart = (chart) => {
+        editing = chart;
+        const info = song(chart);
+        $('popn-po-modal-title').textContent = clean(info.title) || ('Song ' + chart.music);
+        const sheet = $('popn-po-modal-sheet'); sheet.innerHTML = '';
+        const level = Array.isArray(info.levels) && info.levels[chart.sheet] ? ' ' + info.levels[chart.sheet] : '';
+        sheet.appendChild(el('span', 'po-sheet s' + chart.sheet, SHEETS[chart.sheet] + level));
+        $('popn-po-modal-note').textContent = chart.from === 'v28' ? 'Carried over from Jam&Fizz. Changing it here changes it in Jam&Fizz too.' : '';
+        const values = Object.assign({}, profileEditor ? profileEditor.values() : {}, chart.options);
+        chartEditor = editor($('popn-po-modal-editor'), fields, values);
+        $('popn-po-modal').classList.add('is-active');
+      };
+      const closeChart = () => { $('popn-po-modal').classList.remove('is-active'); editing = null; };
+      ['popn-po-modal-close', 'popn-po-modal-cancel'].forEach((id) => $(id).addEventListener('click', closeChart));
+      document.querySelector('#popn-po-modal .modal-background').addEventListener('click', closeChart);
+      $('popn-po-modal-save').addEventListener('click', () => {
+        if (!editing) return;
+        call('pnmSaveChartOptions', { refid, music: editing.music, sheet: editing.sheet, from: editing.from, values: chartEditor.values() }).then((data) => {
+          if (data.ok) { say('Chart options saved.', 'is-success'); closeChart(); loadCharts(); } else say('Could not save.', 'is-danger');
+        });
+      });
+      $('popn-po-modal-delete').addEventListener('click', () => {
+        if (!editing) return;
+        remove({ charts: [{ music: editing.music, sheet: editing.sheet, from: editing.from }] }, 'Delete this chart\'s options? It will use the profile options.');
+      });
+
+      Promise.all([
+        call('pnmOptionFields', {}),
+        fetch('static/asset/catalog/music.json').then((r) => (r.ok ? r.json() : [])).catch(() => []),
+      ]).then(([data, music]) => {
+        fields = data.fields;
+        defaults = Object.assign({}, data.builtin, data.defaults || {});
+        catalog = new Map(music.map((entry) => [Number(entry.id), entry]));
+        return loadProfile().then(loadCharts);
+      }).catch(() => say('Could not reach the server.', 'is-danger'));
+    })();

@@ -1,0 +1,76 @@
+//-
+  Cardless login: the page behind the 2D code the cabinet shows (see handler/cardless.ts).
+  A phone opens it with ?t=<token>, the player picks a profile and the cabinet logs that card in.
+
+div
+  .card
+    .card-header
+      p.card-header-title
+        span.icon
+          i.mdi.mdi-qrcode
+        | Cardless login
+    .card-content
+      .notification.is-info#popn-cardless-status Checking...
+      #popn-cardless-list
+  script.
+    (() => {
+      const status = document.getElementById('popn-cardless-status');
+      const list = document.getElementById('popn-cardless-list');
+      const token = new URLSearchParams(location.search).get('t') || '';
+      const REMEMBER = 'popnCardlessRefid';
+      const messages = {
+        expired: 'This code has expired. Scan the 2D code on the cabinet screen again.',
+        cards: 'The server could not read its card list. Please tell the server admin.',
+        nocard: 'This profile has no card registered. Only profiles that logged in with a card once can be used.',
+      };
+      const say = (text, kind) => {
+        status.className = 'notification ' + kind;
+        status.textContent = text;
+      };
+      const remembered = () => { try { return localStorage.getItem(REMEMBER) || ''; } catch (e) { return ''; } };
+      const remember = (refid) => { try { localStorage.setItem(REMEMBER, refid); } catch (e) {} };
+
+      const login = (profile) => {
+        list.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+        say('Logging in ' + profile.name + '...', 'is-info');
+        emit('pnmCardlessLogin', { token, refid: profile.refid }).then((response) => {
+          const result = response.data || {};
+          if (!result.ok) {
+            say(messages[result.error] || 'Could not log in.', 'is-danger');
+            return;
+          }
+          remember(profile.refid);
+          list.innerHTML = '';
+          say(profile.name + ' is logged in. Enter the PIN on the cabinet.', 'is-success');
+        }).catch(() => say('Could not reach the server. Please try again.', 'is-danger'));
+      };
+
+      if (!token) {
+        say('Scan the 2D code on the cabinet screen with your phone camera to open this page.', 'is-warning');
+        return;
+      }
+      emit('pnmCardlessProfiles', { token }).then((response) => {
+        const result = response.data || {};
+        if (!result.ok) {
+          say(messages[result.error] || 'Could not check the code.', 'is-danger');
+          return;
+        }
+        if (!result.profiles.length) {
+          say('No profile has a card registered yet. Log in with a card once first.', 'is-warning');
+          return;
+        }
+        const last = remembered();
+        const profiles = result.profiles.slice().sort((a, b) => (b.refid === last) - (a.refid === last));
+        say('Choose the profile to log in.', 'is-info');
+        for (const profile of profiles) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'button is-medium is-fullwidth ' + (profile.refid === last ? 'is-primary' : 'is-light');
+          // CORE's Bulma has no spacing helpers (mb-2), so the gap is set here
+          button.style.marginBottom = '0.75rem';
+          button.textContent = profile.name || '(no name)';
+          button.addEventListener('click', () => login(profile));
+          list.appendChild(button);
+        }
+      }).catch(() => say('Could not reach the server. Please try again.', 'is-danger'));
+    })();

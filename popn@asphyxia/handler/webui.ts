@@ -1,12 +1,21 @@
-import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
-import * as https from 'https';
-import { createHash } from 'crypto';
-import { extractIfsTextures, replaceIfsTexture } from './ifs_texture';
+// Node built-ins, declared here because the developer mode (--dev) type-checks plugins without Node's
+// type definitions. The declarations are local to this file.
+declare const require: any;
+declare const Buffer: any;
+declare type Buffer = any;
+declare const process: any;
+declare const BigInt: any;
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const https = require('https');
+const { createHash } = require('crypto');
+import { extractIfsTextures, replaceIfsTexture, yieldToServer } from './ifs_texture';
+import { preparePictures as preparePlayShare } from './playshare';
+import { saveProfileFields } from './options';
 
 type DecorationAsset = { id: number; image: string; label: string };
-type MusicCatalogEntry = { id: number; title: string; genre: string; artist: string; chara1?: number; chara2?: number };
+type MusicCatalogEntry = { id: number; title: string; genre: string; artist: string; chara1?: number; chara2?: number; levels?: number[] };
 type CharacterCatalogEntry = { id: number; name: string; folder?: string; icon?: string; image?: string; iconImage?: string };
 type CustomIfsKind = 'touch_th' | 'lane_cover';
 type CustomIfsDefinition = {
@@ -58,7 +67,32 @@ const appendAssetUpdateLog = (message: string): void => {
   if (assetUpdateLogBuffer.length > 500) assetUpdateLogBuffer.splice(0, assetUpdateLogBuffer.length - 500);
 };
 
-export const getPopnAssetUpdateLog = async (_data: any, send?: WebUISend) => send?.json({ logs: assetUpdateLogBuffer });
+/**
+ * The asset update runs in the background (it takes minutes): starting it answers at once, and the page asks for
+ * the log and whether it is still running. Between files it gives the server a turn, so the game and the other
+ * WebUI pages keep being answered while it runs.
+ */
+let assetJob: { running: boolean, startedAt: number, finishedAt?: number, result?: any } = { running: false, startedAt: 0 };
+
+export const getPopnAssetUpdateLog = async (_data: any, send?: WebUISend) => send?.json({
+  logs: assetUpdateLogBuffer,
+  running: assetJob.running,
+  startedAt: assetJob.startedAt,
+  finishedAt: assetJob.finishedAt,
+  result: assetJob.result ? _.omit(assetJob.result, 'logs') : undefined,
+});
+
+export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => {
+  if (assetJob.running) return send?.json({ status: 'running', startedAt: assetJob.startedAt });
+  assetJob = { running: true, startedAt: Date.now() };
+  send?.json({ status: 'started', startedAt: assetJob.startedAt });
+  runAssetUpdate()
+    .then((result) => { assetJob = { ...assetJob, running: false, finishedAt: Date.now(), result }; })
+    .catch((error) => {
+      appendAssetUpdateLog(`ERROR: ${String(error)}`);
+      assetJob = { ...assetJob, running: false, finishedAt: Date.now(), result: { status: 'error' } };
+    });
+};
 
 const getAssetRoot = (): string => path.resolve('plugins', 'popn@asphyxia', 'webui', 'asset');
 const resolveAssetPath = (relative: string): string | null => {
@@ -77,6 +111,7 @@ const directorySize = (directory: string): number => {
 };
 export const getPopnAssetStorage = async (_data: any, send?: WebUISend) => send?.json({ bytes: directorySize(getAssetRoot()) });
 export const clearPopnGeneratedAssets = async (_data: any, send?: WebUISend) => {
+  if (assetJob.running) return send?.json({ status: 'error', logs: ['The asset update is running. Try again when it is done.'] });
   const root = getAssetRoot();
   for (const name of ['catalog', 'deco', 'deco_seal_preview', 'deco_seat_preview', 'touch_theme', 'lane_cover', 'stage_back', 'highlight', 'official_box', 'official_preview', 'official_playdata']) {
     const target = path.join(root, name);
@@ -293,7 +328,7 @@ const getCharacterIfsIndex = (gameRoot: string): Map<string, string> => {
   return index;
 };
 
-const findCharacterIfs = (gameRoot: string, folder: string): string | undefined => {
+export const findCharacterIfs = (gameRoot: string, folder: string): string | undefined => {
   if (!folder) return undefined;
   const index = getCharacterIfsIndex(gameRoot);
   const exact = index.get(`${folder}.ifs`.toLowerCase());
@@ -477,6 +512,8 @@ export const extractM39MusicCatalog = (gameRoot: string): MusicCatalogEntry[] =>
       artist: text[6] || text[2] || '',
       chara1: dll.readUInt16LE(row + 56) || undefined,
       chara2: dll.readUInt16LE(row + 58) || undefined,
+      // chart levels EASY / NORMAL / HYPER / EX (0 = no chart); M39 2026041500: 2337 gives 15, 30, 43, 48
+      levels: row + 0x50 <= dll.length ? [0, 1, 2, 3].map((sheet) => dll.readUInt8(row + 0x4c + sheet)) : undefined,
     });
   }
   return catalog;
@@ -540,6 +577,11 @@ function installFileAtomically(source: string, destination: string): void {
   if (fs.existsSync(backup)) {
     try { fs.rmSync(backup, { force: true }); } catch {}
   }
+}
+
+/** A catalog the WebUI pages fetch while the asset update runs: they see the old file or the new one, never half of it. */
+function writeJsonAtomically(destination: string, value: any): void {
+  writeFileAtomically(destination, Buffer.from(JSON.stringify(value, null, 2)));
 }
 
 function writeFileAtomically(destination: string, data: Buffer): void {
@@ -665,12 +707,7 @@ export const buildPopnCustomIfs = async (data: any, send?: WebUISend) => {
     registryChanged = true;
     writeCustomIfsRegistry(registry);
 
-    const params = await DB.FindOne<any>(refid, { collection: 'params', version: 'v29' }) || {
-      collection: 'params', version: 'v29', params: {},
-    };
-    params.params = params.params || {};
-    params.params[definition.profileField] = id;
-    await DB.Upsert(refid, { collection: 'params', version: 'v29' }, params);
+    await saveProfileFields(refid, { [definition.profileField]: id });
     committed = true;
 
     appendAssetUpdateLog(`CUSTOM IFS: built ${path.basename(installedArchive)} for ${definition.label}.`);
@@ -778,12 +815,7 @@ export const restorePopnCustomIfs = async (data: any, send?: WebUISend) => {
     registryChanged = true;
     writeCustomIfsRegistry(registry);
 
-    const params = await DB.FindOne<any>(refid, { collection: 'params', version: 'v29' }) || {
-      collection: 'params', version: 'v29', params: {},
-    };
-    params.params = params.params || {};
-    params.params[definition.profileField] = 0;
-    await DB.Upsert(refid, { collection: 'params', version: 'v29' }, params);
+    await saveProfileFields(refid, { [definition.profileField]: 0 });
     committed = true;
 
     appendAssetUpdateLog(`CUSTOM IFS: restored original ${path.basename(installedArchive)}.`);
@@ -818,7 +850,7 @@ export const restorePopnCustomIfs = async (data: any, send?: WebUISend) => {
     finally { customIfsBuildInProgress = false; }
   }
 };
-export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => {
+const runAssetUpdate = async (): Promise<any> => {
   assetUpdateLogBuffer.length = 0;
   const log = (message: string) => appendAssetUpdateLog(message);
   const gameRoot = String(U.GetConfig('popn_m39_root_dir') || '').trim();
@@ -830,8 +862,7 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
   const outputRoot = path.join(assetRoot, 'deco');
   if (!gameRoot || !ifsDirectory) {
     log('ERROR: Configure a valid Game Data Directory first.');
-    send?.json({ status: 'error', logs: assetUpdateLogBuffer });
-    return;
+    return { status: 'error' };
   }
 
   log(`Using game data: ${ifsDirectory}`);
@@ -886,12 +917,12 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
       .filter((entry): entry is { image: string; match: RegExpExecArray } => entry.match !== null)
       .map((entry) => ({ id: Number(entry.match[1]), image: `${outputName}/${path.relative(output, entry.image).replace(/\\/g, '/')}`, label: `${label} ${entry.match[1]}` }))
       .sort((a, b) => a.id - b.id);
-    fs.writeFileSync(path.join(output, 'catalog.json'), JSON.stringify(result, null, 2));
+    writeJsonAtomically(path.join(output, 'catalog.json'), result);
     return result;
   };
   const sealPreviews = await extractIndexedPreview('deco_sh_s', 'deco_seal_preview', 'deco_sh_s', 'SEAL');
   const seatPreviews = await extractIndexedPreview('deco_se_s', 'deco_seat_preview', 'deco_se_s', 'SEAT');
-  if (sealPreviews.length) fs.writeFileSync(path.join(outputRoot, 'catalog.json'), JSON.stringify(sealPreviews, null, 2));
+  if (sealPreviews.length) writeJsonAtomically(path.join(outputRoot, 'catalog.json'), sealPreviews);
 
   const touchDirectory = path.join(path.dirname(ifsDirectory), 'touch_th');
   const touchOutputRoot = path.join(assetRoot, 'touch_theme');
@@ -903,6 +934,7 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
       .filter((entry): entry is { name: string; match: RegExpExecArray } => entry.match !== null)
       .sort((a, b) => Number(a.match[1]) - Number(b.match[1]));
     for (const { name, match } of touchFiles) {
+      await yieldToServer();
       const id = Number(match[1]);
       if (fs.existsSync(path.join(assetRoot, 'official_box', `touch_th_${assetId(id)}.png`))) {
         log(`THEME: ${name} uses official Box thumbnail.`);
@@ -921,7 +953,7 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
       if (images.length > 0) touchCatalog.push({ id, image: `touch_theme/${path.relative(touchOutputRoot, images[0]).replace(/\\/g, '/')}`, label: `THEME ${id.toString().padStart(4, '0')}` });
     }
   }
-  fs.writeFileSync(path.join(touchOutputRoot, 'catalog.json'), JSON.stringify(touchCatalog, null, 2));
+  writeJsonAtomically(path.join(touchOutputRoot, 'catalog.json'), touchCatalog);
   const extractPlayAssets = async (folder: string, expression: RegExp, outputName: string, label: string) => {
     const sourceDirectory = path.join(path.dirname(ifsDirectory), folder);
     const outputDirectory = path.join(assetRoot, outputName);
@@ -929,6 +961,7 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
     if (!fs.existsSync(sourceDirectory)) return result;
     fs.mkdirSync(outputDirectory, { recursive: true });
     for (const name of fs.readdirSync(sourceDirectory)) {
+      await yieldToServer();
       const match = expression.exec(name);
       if (!match) continue;
       const id = Number(match[1]);
@@ -946,7 +979,7 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
       if (images.length) result.push({ id, image: `${outputName}/${path.relative(outputDirectory, images[0]).replace(/\\/g, '/')}`, label: `${label} ${id}` });
     }
     result.sort((a, b) => a.id - b.id);
-    fs.writeFileSync(path.join(outputDirectory, 'catalog.json'), JSON.stringify(result, null, 2));
+    writeJsonAtomically(path.join(outputDirectory, 'catalog.json'), result);
     return result;
   };
   const covers = await extractPlayAssets('cover', /^cover(\d{4})\.ifs$/i, 'lane_cover', 'COVER');
@@ -959,11 +992,12 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
   const charaFiles = findCatalogXml(gameRoot, ['charadb', 'custom_charadb']);
   const dllMusicCatalog = extractM39MusicCatalog(gameRoot);
   const xmlMusicCatalog = parseMusicCatalog(musicFiles);
-  const musicCatalog = [...new Map([...dllMusicCatalog, ...xmlMusicCatalog].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id);
+  const dllLevels = new Map(dllMusicCatalog.map((entry) => [entry.id, entry.levels]));
+  const musicCatalog = [...new Map([...dllMusicCatalog, ...xmlMusicCatalog].map((entry) => [entry.id, { ...entry, levels: entry.levels || dllLevels.get(entry.id) }])).values()].sort((a, b) => a.id - b.id);
   const xmlCharacterCatalog = parseCharacterCatalog(charaFiles);
   const dllCharacterCatalog = extractM39CharacterCatalog(gameRoot);
   const characterCatalog = [...new Map([...dllCharacterCatalog, ...xmlCharacterCatalog].map((entry) => [entry.id, entry])).values()].sort((a, b) => a.id - b.id);
-  fs.writeFileSync(path.join(catalogRoot, 'music.json'), JSON.stringify(musicCatalog, null, 2));
+  writeJsonAtomically(path.join(catalogRoot, 'music.json'), musicCatalog);
 
   // The catalog is complete, but extracting every full-body archive consumes
   // a very large amount of disk and time. Cache art only for characters that
@@ -989,6 +1023,7 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
     } catch (error) { log(`ERROR character icon archive: ${String(error)}`); }
   }
   for (const character of selectedCharacters) {
+    await yieldToServer();
     log(`CHARACTER ${character.id}: ${character.name}`);
     const icon = character.icon ? iconImages.get(`${character.icon}.png`.toLowerCase()) : undefined;
     if (icon) {
@@ -1010,7 +1045,16 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
       }
     } catch (error) { log(`ERROR character ${character.id} (${path.basename(source)}): ${String(error)}`); }
   }
-  fs.writeFileSync(path.join(catalogRoot, 'character.json'), JSON.stringify(characterCatalog, null, 2));
+  // PLAY SHARE cards: song banners, result characters and result screen parts, prepared here once
+  const playShare = await preparePlayShare(gameRoot, characterCatalog, log);
+  // a character picked after this update has no full art above: it gets its PLAY SHARE result picture
+  for (const character of characterCatalog) {
+    if (character.image || !/^[\w-]+$/.test(String(character.folder || ''))) continue;
+    const picture = [`playshare/ha/${character.folder}.png`, `playshare/pose/${character.folder}-goo.png`]
+      .find((relative) => fs.existsSync(path.join(assetRoot, relative)));
+    if (picture) character.image = picture;
+  }
+  writeJsonAtomically(path.join(catalogRoot, 'character.json'), characterCatalog);
   if (dllMusicCatalog.length) log(`Catalog: extracted ${dllMusicCatalog.length} base songs directly from modules\\popn.dll.`);
   else log('ERROR: Could not identify the M39 music table in modules\\popn.dll. No guessed song catalog was written.');
   if (musicFiles.length) log(`Catalog: merged ${xmlMusicCatalog.length} song override entries from ${musicFiles.map((file) => path.basename(file)).join(', ')}.`);
@@ -1018,5 +1062,5 @@ export const syncPopnDecorationAssets = async (_data: any, send?: WebUISend) => 
   else log('ERROR: Could not identify the M39 character table in modules\\popn.dll. No guessed character catalog was written.');
   if (charaFiles.length) log(`Catalog: merged ${xmlCharacterCatalog.length} character override entries from ${charaFiles.map((file) => path.basename(file)).join(', ')}.`);
   log(`Done: ${sealPreviews.length} seal previews, ${seatPreviews.length} seat previews, ${touchCatalog.length} touch themes, ${covers.length + stages.length + highlights.length} play assets.`);
-  send?.json({ status: 'ok', logs: assetUpdateLogBuffer, decorations: sealPreviews.length, seats: seatPreviews.length, touchThemes: touchCatalog.length, playAssets: covers.length + stages.length + highlights.length, songs: musicCatalog.length, characters: characterCatalog.length });
+  return ({ status: 'ok', decorations: sealPreviews.length, seats: seatPreviews.length, touchThemes: touchCatalog.length, playAssets: covers.length + stages.length + highlights.length, songs: musicCatalog.length, characters: characterCatalog.length, playShareBanners: playShare.songs, playShareCharacters: playShare.characters });
 };
