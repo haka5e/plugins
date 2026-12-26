@@ -885,6 +885,8 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
 
     const totalPlayCount = Object.values(scores.scores).reduce((total: number, score: any) => total + (Number(score.cnt) || 0), 0)
         + (version == 'v29' ? Number(params.params.m39_converted_play_cnt || 0) : 0);
+    // Cards from before the play statistics have no credits on record; go by the songs played instead.
+    const totalCredits = play.total > 1 ? play.total : totalPlayCount + 1;
     const todayPlayCount = version == 'v29' ? Number(params.params.m39_today_play_cnt || 0) : 0;
     const totalDays = version == 'v29' ? Number(params.params.m39_total_days || 0) : 0;
     const consecutiveDays = version == 'v29' ? Number(params.params.m39_consecutive_days || 0) : 0;
@@ -922,7 +924,7 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
 
             // Jam&Fizz / High Cheers: the counters those versions were tested with (see write()).
             // usaneko..UniLab: the server's own play statistics (stats.ts).
-            total_play_cnt: K.ITEM('s16', Math.min(modern ? totalPlayCount : play.total, 32767)),
+            total_play_cnt: K.ITEM('s16', Math.min(modern ? totalPlayCount : totalCredits, 32767)),
             today_play_cnt: K.ITEM('s16', modern ? todayPlayCount : play.today),
             consecutive_days: K.ITEM('s16', modern ? consecutiveDays : play.consecutive),
             total_days: K.ITEM('s16', modern ? totalDays : play.totalDays),
@@ -995,7 +997,7 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
         player.account.option_tuto = K.ITEM('bool', show ? 1 : 0);
     }
     if (!modern && _.get(params, 'params.tutorial') === undefined) {
-        player.account.tutorial = K.ITEM('s16', play.total > 1 ? 100 : 0);
+        player.account.tutorial = K.ITEM('s16', totalCredits > 1 ? 100 : 0);
     }
 
     if (version == 'v28' && params.params.tutorial !== undefined) {
