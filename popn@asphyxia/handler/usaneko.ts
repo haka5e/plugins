@@ -1212,6 +1212,10 @@ const getProfile = async (refid: string, version: string, name?: string, omni: b
 
         player.event_p27.first_play = K.ITEM('bool', teams.length == 0);
         player.event_p27.elem_first_play = K.ITEM('bool', batteries.length == 0);
+        // The game adds 10 energy to the battery on the first play of the day.
+        player.event_p27.today_first_play = K.ITEM(
+            'bool', String(params.params.battery_daily_bonus_date || '') !== getGameDay()
+        );
 
         player.event_p27.team = [];        
         for (const team of teams) {
@@ -1584,7 +1588,13 @@ const write = async (req: EamuseInfo, data: any, send: EamuseSend): Promise<any>
         if (_.isNil(achievements.battery)) {
             achievements.battery = [];
         }
-        for (const battery of getNodesAsArray(eventData, 'battery')) {
+        const savedBatteries = getNodesAsArray(eventData, 'battery');
+        if (savedBatteries.length > 0) {
+            // The bonus goes out with the credit's energy. The game's own today_first_play is not read:
+            // it writes the field without setting it.
+            params.params.battery_daily_bonus_date = getGameDay();
+        }
+        for (const battery of savedBatteries) {
             const battery_id = $(battery).number('battery_id');
             const energy = $(battery).number('energy');
             const is_cleared = $(battery).bool('is_cleared');
@@ -2110,7 +2120,6 @@ const EXTRA_DATA_V27: ExtraData = {
     lift_rate: { type: 's16', path: 'option', default: 0 },
     team_id: { type: 's16', path: 'event_p27', default: 0 },
     select_battery_id: { type: 's16', path: 'event_p27', default: 1 },
-    today_first_play: { type: 'bool', path: 'event_p27', default: 1 },
 }
 
 const EXTRA_DATA_V28: ExtraData = {
