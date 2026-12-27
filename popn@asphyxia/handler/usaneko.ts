@@ -141,10 +141,10 @@ const getInfoCommon = async (req: EamuseInfo) => {
             rank: K.ITEM('s16', i + 1),
             chara_num: K.ITEM('s16', chara),
         }));
-        // songs the game keeps locked unless the server lists them (music flag 0x20000, popn.dll 0x94210)
-        if (U.GetConfig("enable_force_unlock")) {
-            result.license_music = K.ARRAY('s16', LICENSE_MUSIC_V29);
-        }
+    }
+    // songs the game keeps locked unless the server lists them (music flag 0x20000, High Cheers popn.dll 0x94210)
+    if (LICENSE_MUSIC[version] && U.GetConfig("enable_force_unlock")) {
+        result.license_music = K.ARRAY('s16', LICENSE_MUSIC[version]);
     }
 
     return result;
@@ -1890,9 +1890,12 @@ const MAX_SHEET = {
     v29: 6,
 };
 
-// High Cheers songs with music flag 0x20000 (popn.dll 2026041500, music table at 0x7061fc + id * 0x138):
-// playable only when info.common lists them in license_music
-const LICENSE_MUSIC_V29 = [670, 2208, 2236, 2257, 2272, 2286, 2288, 2289, 2290, 2309, 2312, 2313, 2314, 2316, 2318, 2319, 2320, 2321];
+// Songs with music flag 0x20000 (High Cheers: popn.dll 2026041500, music table at 0x7061fc + id * 0x138):
+// playable only when info.common lists them in license_music. usaneko..UniLab have none.
+const LICENSE_MUSIC: { [version: string]: number[] } = {
+    v28: [2208, 2236, 2257],
+    v29: [670, 2208, 2236, 2257, 2272, 2286, 2288, 2289, 2290, 2309, 2312, 2313, 2314, 2316, 2318, 2319, 2320, 2321],
+};
 
 const GAME_MAX_DECO_ID = {
     v24: 97,
