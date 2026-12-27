@@ -37,7 +37,7 @@ It started from the community `popn@asphyxia` plugin and was extended for one go
 | Setting | What it does |
 |---|---|
 | Score sharing | Your own records are shared between versions. Rivals always show their records of the version being played. |
-| Unlock all songs | Force unlock (Tune Street town mode songs, Lapistoria and later). In High Cheers this also lists the license songs the game keeps locked. |
+| Unlock all songs | Force unlock (Tune Street town mode songs, Lapistoria and later). In Jam&Fizz and High Cheers this also lists the license songs the game keeps locked. |
 | Sunny Park event | Which Sunny Park event is running. |
 | Game Data Directory | The High Cheers game folder. Needed only for the WebUI Asset Update and the Custom IFS Builder. |
 | Cardless login (High Cheers) | Shows a 2D code on the entry screen (see below). |
